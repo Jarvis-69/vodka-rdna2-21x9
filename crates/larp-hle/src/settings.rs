@@ -74,15 +74,9 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
-            _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
-                && larp_gpu::hud_layout::virtual_hud() =>
-            {
-                if larp_gpu::hud_layout::live() {
-                    When::Reset
-                } else {
-                    When::Start("the experimental HUD frame reset is unavailable")
-                }
-            }
+            // The HUD options are taken at the title's frame reset (where the output size lets
+            // them act, see the menu's note), never at the next start.
+            _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale) => When::Reset,
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -565,7 +559,7 @@ pub fn load(path: PathBuf) {
         // The native ultrawide output is presented at its own size whatever planes the title
         // draws (its 3840x2160 interface plane).
         if let Some(value) = o.written()
-            && larp_gpu::hud_layout::native_ultrawide(size_of(value))
+            && larp_gpu::hud_layout::native_output(size_of(value))
         {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
@@ -1127,14 +1121,15 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 f(run.0, run.1);
             }
         }
+        // The native output's interface stage: 3840x2160, or the virtual HUD's
+        // (`legacy_ui_size`), as its settings copy writes it too, also at 4K.
+        let native = larp_core::NATIVE_OUTPUT.get() == Some(run);
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) if !larp_gpu::dlssfg::separate_4k_ui() => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !native && !larp_gpu::dlssfg::separate_4k_ui() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
-                // The native ultrawide output's interface stage: 3840x2160, or the
-                // virtual HUD's (`legacy_ui_size`), as its settings copy writes it too.
-                let native = larp_core::NATIVE_OUTPUT.get() == Some(run) && larp_gpu::hud_layout::virtual_hud();
-                let (ui_w, ui_h) = legacy_ui_size(native.then(larp_gpu::hud_layout::active_virtual_size).flatten());
+                let virtual_hud = native && larp_gpu::hud_layout::virtual_hud();
+                let (ui_w, ui_h) = legacy_ui_size(virtual_hud.then(larp_gpu::hud_layout::active_virtual_size).flatten());
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, f64::from(ui_w));
                 write(block, 0x640, Kind::U32, f64::from(ui_h));

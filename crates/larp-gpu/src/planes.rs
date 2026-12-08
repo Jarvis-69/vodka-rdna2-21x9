@@ -364,10 +364,14 @@ pub(crate) fn record_to(
             let (plane_w, plane_h) = (source.Width as f32, source.Height as f32);
             let (stage_w, stage_h) = (stage_w as f32, stage_h as f32);
             if stage_w <= plane_w && stage_h <= plane_h && (stage_w < plane_w || stage_h < plane_h) {
-                let (mut dest_w, mut dest_h) = (vp.Height * stage_w / stage_h, vp.Height);
-                if dest_w > vp.Width {
-                    (dest_w, dest_h) = (vp.Width, vp.Width * stage_h / stage_w);
-                }
+                // `vp` is where the whole output picture is shown. When the window's shape is not
+                // the output's, Windows stretches the buffer afterwards, so the stage is placed
+                // by its share of the output picture (aspect against the output's), not by square
+                // pixels of the buffer: the stage fills the picture's height, or its width if wider.
+                let stage_aspect = stage_w / stage_h;
+                let output_aspect = size[0] as f32 / size[1] as f32;
+                let dest_w = vp.Width * (stage_aspect / output_aspect).min(1.0);
+                let dest_h = vp.Height * (output_aspect / stage_aspect).min(1.0);
                 let dest_x = vp.TopLeftX + (vp.Width - dest_w) * 0.5;
                 let dest_y = vp.TopLeftY + (vp.Height - dest_h) * 0.5;
                 scissor = RECT {

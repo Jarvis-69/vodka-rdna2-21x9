@@ -248,11 +248,11 @@ pub fn ultrawide_ui_plane(w: u32, h: u32) -> Option<(u32, u32)> {
 /// [`larp_ultrawide`]'s any-resolution patches, which this then starts
 /// with that size whatever the Ultrawide toggle says. Not 3440x1440 or
 /// 5120x1440 without the toggle: those take larpcity/larp's native
-/// ultrawide output (`larp_gpu::hud_layout::native_ultrawide`, `run`).
+/// ultrawide output (`larp_gpu::hud_layout::native_output`, `run`).
 fn unlisted_resolution() -> Option<(u32, u32)> {
     let text = std::env::var("LARP_RESOLUTION").ok()?;
     let (w, h) = larp_game::settings::output_choice(&text)?;
-    (!larp_game::settings::title_lists(w, h) && !larp_gpu::hud_layout::native_ultrawide((w, h))).then_some((w, h))
+    (!larp_game::settings::title_lists(w, h) && !larp_gpu::hud_layout::native_output((w, h))).then_some((w, h))
 }
 
 /// Script hook DLLs configured via `LARP_SCRIPT_HOOKS` (OS path-list, kept in

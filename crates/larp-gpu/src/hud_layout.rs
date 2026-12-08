@@ -47,14 +47,12 @@ fn virtual_hud_said(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
-/// Whether larpcity/larp's native ultrawide output takes an output of
-/// `size`: 3440x1440 or 5120x1440, unless the launcher's Ultrawide toggle
-/// (`LARP_ULTRAWIDE=1`) gives the title to VI-Ultrawide, whose patches of
-/// the same code it would clash with.
-pub fn native_ultrawide(size: (u32, u32)) -> bool {
-    static VI_ULTRAWIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let toggled = *VI_ULTRAWIDE.get_or_init(|| virtual_hud_said(std::env::var("LARP_ULTRAWIDE").ok().as_deref()));
-    matches!(size, (3440, 1440) | (5120, 1440)) && !toggled
+/// The launcher's Ultrawide toggle (`LARP_ULTRAWIDE=1`): VI-Ultrawide takes
+/// the title's ultrawide sizes, and the native output below stays off, as
+/// both patch the same code.
+fn vi_ultrawide() -> bool {
+    static TOGGLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TOGGLED.get_or_init(|| virtual_hud_said(std::env::var("LARP_ULTRAWIDE").ok().as_deref()))
 }
 
 pub(crate) fn active() -> bool {
@@ -82,6 +80,23 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
         return None;
     }
     Some((base_width.round() as u32, base_height.round() as u32))
+}
+
+/// The largest stage any HUD option can ask for (screen edges at 100%). The title makes its
+/// interface plane and memory pool once, at the stage it starts with, and does not make
+/// the plane again when the stage changes: starting at this size keeps every later choice
+/// inside the plane (a menu change then only shrinks the stage the plane's top-left holds).
+pub fn maximum_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
+    virtual_size(output, true, 1.0)
+}
+
+/// Whether `size` is an output the title draws natively here: the two ultrawide sizes, and with the
+/// virtual HUD every 16:9 size (where `centered` and `screen edges` are the same stage and only the
+/// scale makes a difference). Never with VI-Ultrawide ([`vi_ultrawide`]).
+pub fn native_output(size: (u32, u32)) -> bool {
+    !vi_ultrawide()
+        && (matches!(size, (3440, 1440) | (5120, 1440))
+            || (virtual_hud() && size.1 > 0 && u64::from(size.0) * 9 == u64::from(size.1) * 16))
 }
 
 /// Whether the screen-edge layout was selected for this run.

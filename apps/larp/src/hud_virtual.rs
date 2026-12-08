@@ -13,6 +13,11 @@ static RECREATE_UI: AtomicU8 = AtomicU8::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
+/// Frames the title has run. The title starts on the largest stage (its interface plane and
+/// pool are made once, at that size); the chosen stage is applied only once the title has
+/// settled, since a reset in the first seconds (loading) crashes the title.
+static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const SETTLED_FRAMES: u32 = 1800;
 
 pub fn stage_address() -> Option<usize> {
     match STAGE_ADDRESS.load(Ordering::Acquire) {
@@ -32,7 +37,8 @@ pub fn configure_live(base: usize, request: usize, output: (u32, u32)) {
     OUTPUT.store(u64::from(output.0) | u64::from(output.1) << 32, Ordering::Relaxed);
     TITLE_BASE.store(base, Ordering::Relaxed);
     RESET_REQUEST.store(request, Ordering::Release);
-    if let Some((stage, _)) = requested_stage() {
+    // The title starts at the largest stage; the first frame reset applies the chosen one.
+    if let Some(stage) = larp_hle::modules::d3d12x::maximum_virtual_size(output) {
         larp_hle::modules::d3d12x::enable_live(stage);
     }
 }
@@ -48,6 +54,7 @@ fn requested_stage() -> Option<((u32, u32), (u32, u32))> {
 /// frame end, just like a change of upscaler.
 pub fn frame_begins() {
     let request = RESET_REQUEST.load(Ordering::Acquire);
+    if FRAMES.fetch_add(1, Ordering::Relaxed) < SETTLED_FRAMES { return; }
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
     if request == 0 { return; }
@@ -65,6 +72,7 @@ pub fn frame_begins() {
 /// callback recreates the UI pool and its surfaces.
 pub fn resetting() {
     let base = TITLE_BASE.load(Ordering::Acquire);
+    if FRAMES.load(Ordering::Relaxed) < SETTLED_FRAMES { return; }
     let Some(address) = stage_address() else { return };
     let Some((stage, output)) = requested_stage() else { return };
     if base == 0 { return; }
@@ -134,7 +142,7 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     let info = ImageInfo::parse(original)?;
     let memory = larp_loader::near_data(base, 16)?;
     ensure!(memory % std::mem::align_of::<AtomicU64>() == 0, "unaligned HUD size storage");
-    let (virtual_width, virtual_height) = larp_hle::modules::d3d12x::selected_virtual_size(output)
+    let (virtual_width, virtual_height) = larp_hle::modules::d3d12x::maximum_virtual_size(output)
         .context("HUD dimensions exceed supported texture limits")?;
     // SAFETY: near_data gives this process a fresh aligned writable allocation.
     unsafe { (memory as *mut AtomicU64).write(AtomicU64::new(u64::from(virtual_width) | (u64::from(virtual_height) << 32))) };

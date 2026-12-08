@@ -247,19 +247,25 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    // larpcity/larp's native ultrawide output at 3440x1440 or 5120x1440 (the HUD
-    // placement and scale options belong to it): the interface is drawn on the
-    // title's 3840x2160 stage and placed by the layer. Not with the Ultrawide
-    // toggle, whose VI-Ultrawide patches the same code (`mods`).
-    if let Some(res) = larp_hle::settings::requested_resolution()
-        && larp_gpu::hud_layout::native_ultrawide(res)
+    let series_s = matches!(console, Console::SeriesS);
+    // With the virtual HUD the title's own 4K output is the 16:9 case of the HUD scale too.
+    let requested = larp_hle::settings::requested_resolution()
+        .or_else(|| (larp_hle::modules::d3d12x::virtual_hud() && !series_s).then_some((3840, 2160)));
+    // larpcity/larp's native output at 3440x1440 or 5120x1440, and with the virtual
+    // HUD at 16:9 (the HUD placement and scale options belong to it): the interface
+    // is drawn on the title's 3840x2160 stage and placed by the layer. Not with the
+    // Ultrawide toggle, whose VI-Ultrawide patches the same code (`mods`).
+    if let Some(res) = requested
+        && larp_hle::modules::d3d12x::native_output(res)
+        && !(series_s && !matches!(res, (3440, 1440) | (5120, 1440)))
     {
-        let series_s = matches!(console, Console::SeriesS);
         let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
             // The experimental virtual HUD: the title's interface size is redirected to a
             // stage the HUD options choose.
             anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
-            let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
+            // Start at the largest stage: the interface plane and the memory pool are made
+            // once, at this size, and the first frame reset applies the chosen one.
+            let size = larp_hle::modules::d3d12x::maximum_virtual_size(res)
                 .context("HUD dimensions exceed supported texture limits")?;
             let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
             crate::hud_virtual::install(image.base(), &hash, &original, res)?;
