@@ -62,6 +62,12 @@ pub enum Target {
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
+    /// Experimental radar placement on native ultrawide output
+    /// (`larp_gpu::hud_layout`): 0 centered, 1 at the screen's edges.
+    HudPlacement,
+    /// Experimental radar size on native ultrawide output
+    /// (`larp_gpu::hud_layout`): 0.5 to 1.5, anchored at the bottom left.
+    HudScale,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -103,6 +109,8 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::HudPlacement => Some("centered"),
+            Target::HudScale => Some("100%"),
         }
     }
 
@@ -127,7 +135,9 @@ impl Target {
             | Target::DisplayMode
             | Target::Hdr
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::HudPlacement
+            | Target::HudScale => false,
         }
     }
 }
@@ -473,6 +483,26 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Experimental radar placement on native ultrawide output.",
+        target: Target::HudPlacement,
+        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
+        key: "hud_scale",
+        page: Page::Picture,
+        label: "HUD scale",
+        about: "Experimental radar size, anchored at the bottom left.",
+        target: Target::HudScale,
+        choices: &[c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HUD_SCALE"),
     },
     Setting {
         key: "upscaler_sharpener",

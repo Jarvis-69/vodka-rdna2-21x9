@@ -14884,9 +14884,11 @@ impl Host {
                 Some((&**plane, viewed, of.Width as u32, of.Height))
             })
             .collect();
-        // The scene plane sets the presentation size. Overlay planes, including
-        // the Series S 4K UI, are sampled at that size when composed.
-        let size @ [width, height] = [desc.Width as u32, desc.Height];
+        // The scene plane sets the presentation size, or the native ultrawide
+        // output's own size where one was chosen (`output_mode`). Overlay planes,
+        // including the Series S 4K UI, are sampled at that size when composed.
+        let (width, height) = crate::output_mode::for_planes((desc.Width as u32, desc.Height), std::iter::empty());
+        let size = [width, height];
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {

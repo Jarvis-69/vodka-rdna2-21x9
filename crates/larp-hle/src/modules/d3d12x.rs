@@ -51,6 +51,11 @@ pub use larp_gpu::shader_cache::{
 /// translator.
 pub use larp_gpu::shader_replace;
 
+/// The experimental title-side HUD dimensions selected in settings.
+pub use larp_gpu::hud_layout::{
+    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
+};
+
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
 /// threads wait for pipelines.
 pub fn feed_watchdog_at(at: usize) {

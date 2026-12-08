@@ -342,16 +342,62 @@ pub(crate) fn record_to(
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
         let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[viewport.unwrap_or(D3D12_VIEWPORT {
+        let mut vp = viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        })]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        });
+        // The experimental virtual HUD: the title draws the interface in the top-left `stage`
+        // of a plane that keeps the size it was made at, so the plane is drawn with a viewport
+        // that shows that part alone, filling the output (`screen edges`) or its middle (`centered`).
+        let mut scissor = RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 };
+        let mut cropped = false;
+        if blend
+            && crate::hud_layout::virtual_hud()
+            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+            && let Some((stage_w, stage_h)) = crate::hud_layout::active_virtual_size()
+        {
+            let source = plane.GetDesc();
+            let (plane_w, plane_h) = (source.Width as f32, source.Height as f32);
+            let (stage_w, stage_h) = (stage_w as f32, stage_h as f32);
+            if stage_w <= plane_w && stage_h <= plane_h && (stage_w < plane_w || stage_h < plane_h) {
+                let (mut dest_w, mut dest_h) = (vp.Height * stage_w / stage_h, vp.Height);
+                if dest_w > vp.Width {
+                    (dest_w, dest_h) = (vp.Width, vp.Width * stage_h / stage_w);
+                }
+                let dest_x = vp.TopLeftX + (vp.Width - dest_w) * 0.5;
+                let dest_y = vp.TopLeftY + (vp.Height - dest_h) * 0.5;
+                scissor = RECT {
+                    left: dest_x.floor() as i32,
+                    top: dest_y.floor() as i32,
+                    right: (dest_x + dest_w).ceil() as i32,
+                    bottom: (dest_y + dest_h).ceil() as i32,
+                };
+                vp.TopLeftX = dest_x;
+                vp.TopLeftY = dest_y;
+                vp.Width = dest_w * plane_w / stage_w;
+                vp.Height = dest_h * plane_h / stage_h;
+                cropped = true;
+            }
+        }
+        if !cropped
+            && blend
+            && !crate::hud_layout::active()
+            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+        {
+            let source = plane.GetDesc();
+            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                vp.TopLeftX += (vp.Width - width) * 0.5;
+                vp.Width = width;
+            }
+        }
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[vp]);
+        list.RSSetScissorRects(&[scissor]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }

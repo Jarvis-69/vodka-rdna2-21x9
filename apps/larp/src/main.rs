@@ -8,6 +8,7 @@ mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
+mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;

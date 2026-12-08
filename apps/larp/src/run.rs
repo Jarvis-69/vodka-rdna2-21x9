@@ -247,6 +247,31 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // larpcity/larp's native ultrawide output at 3440x1440 or 5120x1440 (the HUD
+    // placement and scale options belong to it): the interface is drawn on the
+    // title's 3840x2160 stage and placed by the layer. Not with the Ultrawide
+    // toggle, whose VI-Ultrawide patches the same code (`mods`).
+    if let Some(res) = larp_hle::settings::requested_resolution()
+        && larp_gpu::hud_layout::native_ultrawide(res)
+    {
+        let series_s = matches!(console, Console::SeriesS);
+        let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+            // The experimental virtual HUD: the title's interface size is redirected to a
+            // stage the HUD options choose.
+            anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
+            let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
+                .context("HUD dimensions exceed supported texture limits")?;
+            let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+            crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+            size
+        } else {
+            (3840, 2160)
+        };
+        // SAFETY: the mapped image is live and no title thread has started.
+        unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+        let _ = larp_core::NATIVE_OUTPUT.set(res);
+        println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+    }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
@@ -283,6 +308,13 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
+    if larp_hle::modules::d3d12x::virtual_hud()
+        && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
+        && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
+        && crate::hooks::frame_reset_for_hud(image.base(), &mode)
+    {
+        crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
+    }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());

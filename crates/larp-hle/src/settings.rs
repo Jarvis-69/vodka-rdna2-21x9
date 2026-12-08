@@ -74,6 +74,15 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
+                && larp_gpu::hud_layout::virtual_hud() =>
+            {
+                if larp_gpu::hud_layout::live() {
+                    When::Reset
+                } else {
+                    When::Start("the experimental HUD frame reset is unavailable")
+                }
+            }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -321,6 +330,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // One of the option's own values, by its text.
+        Target::HudPlacement | Target::HudScale => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
@@ -372,6 +385,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
+        Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -413,6 +428,8 @@ fn ours_status(target: Target) -> String {
         Target::FirstPerson
         | Target::ScreenEffect(_)
         | Target::DrawScale
+        | Target::HudPlacement
+        | Target::HudScale
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -545,6 +562,14 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        // The native ultrawide output is presented at its own size whatever planes the title
+        // draws (its 3840x2160 interface plane).
+        if let Some(value) = o.written()
+            && larp_gpu::hud_layout::native_ultrawide(size_of(value))
+        {
+            let (width, height) = size_of(value);
+            larp_gpu::set_present_size(width, height);
+        }
         let given = match &o.env {
             Some((_, v)) => format!("{} from {}", o.number(*v), fixed_by(o.def)),
             None => "the title's own, its saved setting".to_owned(),
@@ -570,6 +595,15 @@ pub fn output_size() -> Option<(u32, u32)> {
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
     o.env.as_ref().map(|(_, v)| size_of(*v))
+}
+
+/// The output size this run asks for, from the environment or the settings
+/// file; `None` when left at the title's own. Known from [`load`] on.
+pub fn requested_resolution() -> Option<(u32, u32)> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    o.written().map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
@@ -762,7 +796,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::HudPlacement
+            | Target::HudScale => None,
         }
     }
 }
@@ -799,7 +835,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::HudPlacement
+            | Target::HudScale => {}
         }
     }
 }
@@ -1033,7 +1071,9 @@ pub fn any_size_patches(patched: impl Fn() -> bool + Send + Sync + 'static) {
 }
 
 fn any_size() -> bool {
-    ANY_SIZE.get().is_some_and(|patched| patched())
+    // larpcity/larp's native ultrawide output patches the title's mode for its
+    // own size (`apps/larp` hooks' `ultrawide_output`).
+    larp_core::NATIVE_OUTPUT.get().is_some() || ANY_SIZE.get().is_some_and(|patched| patched())
 }
 
 /// The largest of the title's own sizes inside `w` x `h` (the smallest of
@@ -1091,9 +1131,13 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
             (0, _) | (_, 0) => {}
             (3840, 2160) if !larp_gpu::dlssfg::separate_4k_ui() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
+                // The native ultrawide output's interface stage: 3840x2160, or the
+                // virtual HUD's (`legacy_ui_size`), as its settings copy writes it too.
+                let native = larp_core::NATIVE_OUTPUT.get() == Some(run) && larp_gpu::hud_layout::virtual_hud();
+                let (ui_w, ui_h) = legacy_ui_size(native.then(larp_gpu::hud_layout::active_virtual_size).flatten());
                 write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
+                write(block, 0x63C, Kind::U32, f64::from(ui_w));
+                write(block, 0x640, Kind::U32, f64::from(ui_h));
             }
         }
     }
@@ -1235,6 +1279,13 @@ pub unsafe fn asking(manager: usize) {
         }
     );
     drop(copy);
+}
+
+/// Resolves the legacy UI surface size (`+0x63C/+0x640`) for the output sizes that use the
+/// native ultrawide output. Only uses a virtual HUD layout when `ultrawide_output` actually
+/// installed one; otherwise `(3840, 2160)` matches the patched UI memory pool.
+fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
+    active_virtual.unwrap_or((3840, 2160))
 }
 
 /// The calling thread, for the log.
