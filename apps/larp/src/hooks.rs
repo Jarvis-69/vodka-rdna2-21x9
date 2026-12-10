@@ -966,6 +966,150 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     }
 }
 
+/// `frame_subrender_run_job` as it was.
+static JOB_RUN: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's queue of parallel render phases, in the image as mapped
+/// (`larp_game::hooks::PhaseJobs`).
+struct PhaseQueue {
+    lock: usize,
+    lock_fn: extern "system" fn(usize),
+    unlock_fn: extern "system" fn(usize),
+    ring: usize,
+    taken: usize,
+    queued: usize,
+    id: usize,
+}
+
+static PHASE_QUEUE: std::sync::OnceLock<PhaseQueue> = std::sync::OnceLock::new();
+
+/// Microseconds a job of each phase number took on a recording thread, a
+/// moving average (an eighth of each new one).
+static PHASE_US: [std::sync::atomic::AtomicU32; 256] = [const { std::sync::atomic::AtomicU32::new(0) }; 256];
+
+/// Jobs moved to the head of the queue so far.
+static PHASES_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl PhaseQueue {
+    /// A queued job's phase number.
+    fn phase(&self, job: usize) -> usize {
+        // SAFETY: a job the title queued, whose slot lives for the process.
+        (unsafe { ((job + self.id) as *const u32).read_unaligned() } & 0xFF) as usize
+    }
+
+    /// Under the title's lock of the ring: the queued job whose phase took
+    /// the longest so far goes to the head, where the next recording thread
+    /// to take one takes it; the job that was at the head goes to its place.
+    /// Only who starts which job when moves: each job runs in its own slot
+    /// and its slot's command list is submitted where it was.
+    fn longest_first(&self) {
+        let mut moved = 0;
+        (self.lock_fn)(self.lock);
+        // SAFETY: the title's ring, its index and its count, under its lock.
+        unsafe {
+            let queued = (self.queued as *const i32).read();
+            let taken = (self.taken as *const i32).read();
+            let ring = self.ring as *mut usize;
+            let at = |k: i32| ((taken + k) & 127) as usize;
+            let head = at(1);
+            let first = ring.add(head).read();
+            if queued >= 2 && first != 0 {
+                let cost = |job: usize| PHASE_US[self.phase(job)].load(Ordering::Relaxed);
+                let mut best = (head, cost(first));
+                for k in 2..=queued.min(128) {
+                    let job = ring.add(at(k)).read();
+                    // (A null pointer ends a thread's turn: the jobs of this
+                    // round lie before the first.)
+                    if job == 0 {
+                        break;
+                    }
+                    let c = cost(job);
+                    if c > best.1 {
+                        best = (at(k), c);
+                    }
+                }
+                if best.0 != head {
+                    ring.add(head).write(ring.add(best.0).read());
+                    ring.add(best.0).write(first);
+                    moved = PHASES_MOVED.fetch_add(1, Ordering::Relaxed) + 1;
+                }
+            }
+        }
+        (self.unlock_fn)(self.lock);
+        // Said at 64 moves, 128, 256 and so on, with the longest phases.
+        if moved >= 64 && moved.is_power_of_two() {
+            let mut longest: Vec<(u32, usize)> =
+                PHASE_US.iter().enumerate().map(|(id, us)| (us.load(Ordering::Relaxed), id)).filter(|p| p.0 > 0).collect();
+            longest.sort_unstable_by(|a, b| b.cmp(a));
+            let named: Vec<String> = longest.iter().take(4).map(|(us, id)| format!("{id} {:.1} ms", f64::from(*us) / 1000.0)).collect();
+            tracing::info!(moved, "render phases: jobs moved to the head of the queue so far (LARP_PHASE_ORDER); the longest by number: {}", named.join(", "));
+        }
+    }
+}
+
+/// In place of `frame_subrender_run_job(job, context, compute_context)`
+/// with `LARP_PHASE_ORDER=longest`: the queue's longest job to its head
+/// first ([`PhaseQueue::longest_first`]), then the job as it was, timed
+/// for its phase. The longest phase of a frame (its lighting, 12 to 18 ms a
+/// frame in a city) was handed out last by the title's order and started
+/// when the others were done, last on the frame's critical path.
+extern "system" fn job_run(job: usize, context: usize, compute: usize) {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize) = unsafe { std::mem::transmute(JOB_RUN.load(Ordering::Acquire)) };
+    let Some(q) = PHASE_QUEUE.get() else {
+        return original(job, context, compute);
+    };
+    q.longest_first();
+    let began = std::time::Instant::now();
+    original(job, context, compute);
+    let us = began.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+    let average = &PHASE_US[q.phase(job)];
+    let was = average.load(Ordering::Relaxed);
+    let now = if was == 0 { us } else { was - was / 8 + us / 8 };
+    average.store(now, Ordering::Relaxed);
+}
+
+/// With `LARP_PHASE_ORDER=longest` (a test, off by default), detours the
+/// title's job runner in the image at `base` if it is a build we have it
+/// for ([`job_run`]). Call before the title runs.
+pub fn phase_order(blake3_hex: &str, base: usize) {
+    if !std::env::var("LARP_PHASE_ORDER").is_ok_and(|v| v.trim() == "longest") {
+        return;
+    }
+    let Some(j) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.phase_jobs) else {
+        tracing::warn!("hook: none for this build (render phase jobs): LARP_PHASE_ORDER is not followed");
+        return;
+    };
+    // SAFETY: the title's functions at those offsets of this exact image
+    // (its hash): `lock(&lock)` and `unlock(&lock)`.
+    let (lock_fn, unlock_fn) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.lock_fn),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.unlock_fn),
+        )
+    };
+    let _ = PHASE_QUEUE.set(PhaseQueue {
+        lock: base + j.lock,
+        lock_fn,
+        unlock_fn,
+        ring: base + j.ring,
+        taken: base + j.taken,
+        queued: base + j.queued,
+        id: j.id,
+    });
+    let f = j.run;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, job_run as *const () as usize, &JOB_RUN) } {
+        Ok(()) => tracing::info!(
+            "hook: frame_subrender_run_job at title+{:#x}: the recording threads take the queued render phase that \
+             took the longest first (LARP_PHASE_ORDER=longest)",
+            f.rva
+        ),
+        Err(e) => tracing::warn!("hook: frame_subrender_run_job at title+{:#x} not placed: {e}; LARP_PHASE_ORDER is not followed", f.rva),
+    }
+}
+
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
