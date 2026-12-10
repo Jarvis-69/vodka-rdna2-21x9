@@ -966,147 +966,78 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     }
 }
 
-/// `frame_subrender_run_job` as it was.
-static JOB_RUN: AtomicUsize = AtomicUsize::new(0);
+/// `cmd_chunk_new` as it was ([`chunk_new`]).
+static CHUNK_NEW: AtomicUsize = AtomicUsize::new(0);
+/// The title's spare chunk tokens (its address).
+static CHUNK_SPARE: AtomicUsize = AtomicUsize::new(0);
 
-/// The title's queue of parallel render phases, in the image as mapped
-/// (`larp_game::hooks::PhaseJobs`).
-struct PhaseQueue {
-    lock: usize,
-    lock_fn: extern "system" fn(usize),
-    unlock_fn: extern "system" fn(usize),
-    ring: usize,
-    taken: usize,
-    queued: usize,
-    id: usize,
-}
+/// Since the last line: new chunks, the ones that waited (over 20 us), the
+/// microseconds they waited, the longest wait, the fewest spare tokens seen.
+static CHUNKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static CHUNK_SPARE_LEAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MAX);
+/// When the last line was said (ms since the first call), and that first call.
+static CHUNK_SAID_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CHUNK_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
-static PHASE_QUEUE: std::sync::OnceLock<PhaseQueue> = std::sync::OnceLock::new();
-
-/// Microseconds a job of each phase number took on a recording thread, a
-/// moving average (an eighth of each new one).
-static PHASE_US: [std::sync::atomic::AtomicU32; 256] = [const { std::sync::atomic::AtomicU32::new(0) }; 256];
-
-/// Jobs moved to the head of the queue so far.
-static PHASES_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-impl PhaseQueue {
-    /// A queued job's phase number.
-    fn phase(&self, job: usize) -> usize {
-        // SAFETY: a job the title queued, whose slot lives for the process.
-        (unsafe { ((job + self.id) as *const u32).read_unaligned() } & 0xFF) as usize
-    }
-
-    /// Under the title's lock of the ring: the queued job whose phase took
-    /// the longest so far goes to the head, where the next recording thread
-    /// to take one takes it; the job that was at the head goes to its place.
-    /// Only who starts which job when moves: each job runs in its own slot
-    /// and its slot's command list is submitted where it was.
-    fn longest_first(&self) {
-        let mut moved = 0;
-        (self.lock_fn)(self.lock);
-        // SAFETY: the title's ring, its index and its count, under its lock.
-        unsafe {
-            let queued = (self.queued as *const i32).read();
-            let taken = (self.taken as *const i32).read();
-            let ring = self.ring as *mut usize;
-            let at = |k: i32| ((taken + k) & 127) as usize;
-            let head = at(1);
-            let first = ring.add(head).read();
-            if queued >= 2 && first != 0 {
-                let cost = |job: usize| PHASE_US[self.phase(job)].load(Ordering::Relaxed);
-                let mut best = (head, cost(first));
-                for k in 2..=queued.min(128) {
-                    let job = ring.add(at(k)).read();
-                    // (A null pointer ends a thread's turn: the jobs of this
-                    // round lie before the first.)
-                    if job == 0 {
-                        break;
-                    }
-                    let c = cost(job);
-                    if c > best.1 {
-                        best = (at(k), c);
-                    }
-                }
-                if best.0 != head {
-                    ring.add(head).write(ring.add(best.0).read());
-                    ring.add(best.0).write(first);
-                    moved = PHASES_MOVED.fetch_add(1, Ordering::Relaxed) + 1;
-                }
-            }
-        }
-        (self.unlock_fn)(self.lock);
-        // Said at 64 moves, 128, 256 and so on, with the longest phases.
-        if moved >= 64 && moved.is_power_of_two() {
-            let mut longest: Vec<(u32, usize)> =
-                PHASE_US.iter().enumerate().map(|(id, us)| (us.load(Ordering::Relaxed), id)).filter(|p| p.0 > 0).collect();
-            longest.sort_unstable_by(|a, b| b.cmp(a));
-            let named: Vec<String> = longest.iter().take(4).map(|(us, id)| format!("{id} {:.1} ms", f64::from(*us) / 1000.0)).collect();
-            tracing::info!(moved, "render phases: jobs moved to the head of the queue so far (LARP_PHASE_ORDER); the longest by number: {}", named.join(", "));
-        }
-    }
-}
-
-/// In place of `frame_subrender_run_job(job, context, compute_context)`
-/// with `LARP_PHASE_ORDER=longest`: the queue's longest job to its head
-/// first ([`PhaseQueue::longest_first`]), then the job as it was, timed
-/// for its phase. The longest phase of a frame (its lighting, 12 to 18 ms a
-/// frame in a city) was handed out last by the title's order and started
-/// when the others were done, last on the frame's critical path.
-extern "system" fn job_run(job: usize, context: usize, compute: usize) {
+/// In place of `cmd_chunk_new(context, a, b)` with `LARP_CHUNK_TIMES=1`: the
+/// function as it was, timed, and its result (the chunk: the decompiler
+/// shows the function as void, but its caller stores what it leaves in
+/// `rax`); every 5 s a line of what the recording
+/// contexts' chunk getting cost (a wait here is a recording thread with no
+/// budget left and no spare token: it stands until another job gives
+/// chunks back).
+extern "system" fn chunk_new(context: usize, a: usize, b: usize) -> usize {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize) = unsafe { std::mem::transmute(JOB_RUN.load(Ordering::Acquire)) };
-    let Some(q) = PHASE_QUEUE.get() else {
-        return original(job, context, compute);
-    };
-    q.longest_first();
+    let original: extern "system" fn(usize, usize, usize) -> usize = unsafe { std::mem::transmute(CHUNK_NEW.load(Ordering::Acquire)) };
+    let spare_at = CHUNK_SPARE.load(Ordering::Relaxed);
+    // SAFETY: the title's spare count (an i32 it changes atomically).
+    let spare = unsafe { (spare_at as *const i32).read_volatile() };
+    CHUNK_SPARE_LEAST.fetch_min(i64::from(spare), Ordering::Relaxed);
     let began = std::time::Instant::now();
-    original(job, context, compute);
-    let us = began.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
-    let average = &PHASE_US[q.phase(job)];
-    let was = average.load(Ordering::Relaxed);
-    let now = if was == 0 { us } else { was - was / 8 + us / 8 };
-    average.store(now, Ordering::Relaxed);
+    let chunk = original(context, a, b);
+    let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    CHUNKS[0].fetch_add(1, Ordering::Relaxed);
+    if us > 20 {
+        CHUNKS[1].fetch_add(1, Ordering::Relaxed);
+        CHUNKS[2].fetch_add(us, Ordering::Relaxed);
+        CHUNKS[3].fetch_max(us, Ordering::Relaxed);
+    }
+    let epoch = *CHUNK_EPOCH.get_or_init(std::time::Instant::now);
+    let now_ms = epoch.elapsed().as_millis() as u64;
+    let said = CHUNK_SAID_MS.load(Ordering::Relaxed);
+    if now_ms >= said + 5000 && CHUNK_SAID_MS.compare_exchange(said, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let n: [u64; 4] = std::array::from_fn(|i| CHUNKS[i].swap(0, Ordering::Relaxed));
+        let least = CHUNK_SPARE_LEAST.swap(i64::MAX, Ordering::Relaxed);
+        let secs = (now_ms - said) as f64 / 1000.0;
+        tracing::info!(
+            "command-buffer chunks (LARP_CHUNK_TIMES), per second over {secs:.1} s: {:.0} new, {:.1} of them waited              (over 20 us; {:.2} ms waited a second in all, the longest {:.2} ms); spare tokens at least {least}",
+            n[0] as f64 / secs,
+            n[1] as f64 / secs,
+            n[2] as f64 / 1000.0 / secs,
+            n[3] as f64 / 1000.0
+        );
+    }
+    chunk
 }
 
-/// With `LARP_PHASE_ORDER=longest` (a test, off by default), detours the
-/// title's job runner in the image at `base` if it is a build we have it
-/// for ([`job_run`]). Call before the title runs.
-pub fn phase_order(blake3_hex: &str, base: usize) {
-    if !std::env::var("LARP_PHASE_ORDER").is_ok_and(|v| v.trim() == "longest") {
+/// With `LARP_CHUNK_TIMES=1` (a measurement, off by default), detours the
+/// title's `cmd_chunk_new` in the image at `base` if it is a build we have it
+/// for ([`chunk_new`]). Call before the title runs.
+pub fn chunk_times(blake3_hex: &str, base: usize) {
+    if !std::env::var("LARP_CHUNK_TIMES").is_ok_and(|v| v.trim() == "1") {
         return;
     }
-    let Some(j) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.phase_jobs) else {
-        tracing::warn!("hook: none for this build (render phase jobs): LARP_PHASE_ORDER is not followed");
+    let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.command_chunks) else {
+        tracing::warn!("hook: none for this build (command-buffer chunks): LARP_CHUNK_TIMES is not followed");
         return;
     };
-    // SAFETY: the title's functions at those offsets of this exact image
-    // (its hash): `lock(&lock)` and `unlock(&lock)`.
-    let (lock_fn, unlock_fn) = unsafe {
-        (
-            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.lock_fn),
-            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.unlock_fn),
-        )
-    };
-    let _ = PHASE_QUEUE.set(PhaseQueue {
-        lock: base + j.lock,
-        lock_fn,
-        unlock_fn,
-        ring: base + j.ring,
-        taken: base + j.taken,
-        queued: base + j.queued,
-        id: j.id,
-    });
-    let f = j.run;
+    CHUNK_SPARE.store(base + c.spare, Ordering::Relaxed);
+    let f = c.new_chunk;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, job_run as *const () as usize, &JOB_RUN) } {
-        Ok(()) => tracing::info!(
-            "hook: frame_subrender_run_job at title+{:#x}: the recording threads take the queued render phase that \
-             took the longest first (LARP_PHASE_ORDER=longest)",
-            f.rva
-        ),
-        Err(e) => tracing::warn!("hook: frame_subrender_run_job at title+{:#x} not placed: {e}; LARP_PHASE_ORDER is not followed", f.rva),
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, chunk_new as *const () as usize, &CHUNK_NEW) } {
+        Ok(()) => tracing::info!("hook: cmd_chunk_new at title+{:#x}: timed, a line every 5 s (LARP_CHUNK_TIMES)", f.rva),
+        Err(e) => tracing::warn!("hook: cmd_chunk_new at title+{:#x} not placed: {e}; LARP_CHUNK_TIMES is not followed", f.rva),
     }
 }
 

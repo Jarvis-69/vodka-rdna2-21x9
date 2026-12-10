@@ -839,6 +839,24 @@ pub struct PhaseJobs {
     pub full_checks: &'static [QueueFullCheck],
 }
 
+/// Where a recording context gets a new chunk of command-buffer memory
+/// (`cmd_chunk_new(context, ...)`, called when the current chunk is full).
+/// A context may hold as many chunks as its budget word allows (`[context
+/// + 0x12198]`: limit in bits 0-7, in use in bits 8-15); past it the
+/// function takes a token from the spare count and waits on the budget word
+/// while there is none. The budget a parallel phase's job starts with comes
+/// from a table of five (rva 0x9C3_D7F0), by the job's place in its round
+/// and the jobs in flight: made for the five recording threads the title
+/// has, so with more threads the jobs past the fifth start with none.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandChunks {
+    /// `cmd_chunk_new`: `push r15`, `push r14`, `push rsi`; `push rdi`,
+    /// `push rbp`, `push rbx`, `sub rsp, 58h` follow.
+    pub new_chunk: Function,
+    /// The spare tokens (i32).
+    pub spare: usize,
+}
+
 /// One of [`PhaseJobs::full_checks`].
 #[derive(Debug, Clone, Copy)]
 pub struct QueueFullCheck {
@@ -1189,6 +1207,8 @@ pub struct Hooks {
     pub render_phases_create: Option<Function>,
     /// The parallel render phases' queue ([`PhaseJobs`]).
     pub phase_jobs: Option<PhaseJobs>,
+    /// The recording contexts' command-buffer chunks ([`CommandChunks`]).
+    pub command_chunks: Option<CommandChunks>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
     /// with the state object alone. It runs the tick's job graph (the pads
@@ -1499,6 +1519,10 @@ const HOOKS: &[Hooks] = &[Hooks {
                 lock_in_rdi: true,
             },
         ],
+    }),
+    command_chunks: Some(CommandChunks {
+        new_chunk: Function { rva: 0x49B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        spare: 0x9C3_D7EC,
     }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
