@@ -12,6 +12,11 @@
 //!
 //! Ported from MrEikka/jaxe (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
+//!
+//! Its interpolation (compute passes, on the queue it is made with) runs on a high-priority compute queue of its
+//! own where its lists can be made compute ones ([`crate::xefg_lists`]): there it overlaps the graphics queue's next
+//! frame, which it waited at each present (larpcity/larp#4487: on an RX 6800, 3.7 ms of each real frame on the
+//! graphics queue, 2.0 on its own). `LARP_XEFG_QUEUE=graphics` keeps it on the graphics queue.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
@@ -19,7 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Re
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE,
+    D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
 
@@ -136,6 +144,8 @@ struct Api {
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
+    /// `xefgSwapChainDestroy`, for a context whose swap chain could not be made (where the library has it).
+    destroy: Option<unsafe extern "C" fn(Handle) -> i32>,
 }
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
@@ -281,6 +291,8 @@ fn load() -> Result<Api, String> {
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
         xell_sleep: f!(xell, c"xellSleep"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
+        // SAFETY: the SDK's export of the field's signature.
+        destroy: find(fg, c"xefgSwapChainDestroy").ok().map(|f| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(Handle) -> i32>(f) }),
     })
 }
 
@@ -321,6 +333,98 @@ struct Running {
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     meter: Meter,
+    /// With the interpolation on a compute queue of its own: that queue, put behind the graphics queue at each
+    /// present ([`before_present`]).
+    after_graphics: Option<AfterGraphics>,
+}
+
+/// XeFG's own compute queue, a fence the graphics queue signals before each present and that queue waits for, and
+/// the fence's last value.
+struct AfterGraphics {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+/// XeFG's interpolation runs on a compute queue of its own, where it overlaps the graphics queue's next frame.
+/// `LARP_XEFG_QUEUE=graphics` keeps it on the graphics queue (for comparing; a `libxess_fg.dll` build not in
+/// [`crate::xefg_lists::KNOWN`] stays there too).
+fn on_compute_queue() -> bool {
+    !std::env::var("LARP_XEFG_QUEUE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("graphics"))
+}
+
+/// A high-priority compute queue for XeFG's interpolation, and the fence that puts it behind the graphics queue.
+fn own_queue(device: &ID3D12Device) -> Option<(ID3D12CommandQueue, ID3D12Fence)> {
+    // SAFETY: a live device.
+    let made = unsafe {
+        device
+            .CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                ..Default::default()
+            })
+            .and_then(|queue| Ok((queue, device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?)))
+    };
+    made.map_err(|error| tracing::warn!(%error, "XeSS frame generation: no compute queue for its interpolation; on the graphics queue"))
+        .ok()
+}
+
+/// Why XeFG's swap chain was not made ([`make`]).
+enum Unmade {
+    /// Its context could not be made: the device does not take it.
+    Context,
+    /// Its swap chain could not be made on the queue given (the SDK's code).
+    Chain(i32),
+}
+
+/// XeFG's context and its swap chain for `hwnd` on `queue`, with latency reduction from `xell`: the context and the
+/// swap chain (a reference of ours). A context whose swap chain could not be made is let go where the library can.
+fn make(
+    api: &Api,
+    factory: &IDXGIFactory2,
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+    xell: Handle,
+    flags: u32,
+) -> Result<(Handle, *mut c_void), Unmade> {
+    let mut fg = null_mut();
+    // SAFETY: the host device and room for the handle.
+    if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
+        return Err(Unmade::Context);
+    }
+    let params = InitParams {
+        application_swap_chain: null_mut(),
+        init_flags: flags,
+        // The most the card offers (a fixed number past it is refused: "invalid argument" off Intel cards, which
+        // offer one); the multiplier asked is set within it once made.
+        max_interpolated_frames: u32::MAX,
+        creation_node_mask: 0,
+        visible_node_mask: 0,
+        temp_buffer_heap: null_mut(),
+        buffer_heap_offset: 0,
+        temp_texture_heap: null_mut(),
+        texture_heap_offset: 0,
+        pipeline_library: null_mut(),
+        ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
+    };
+    let mut chain = null_mut();
+    // SAFETY: live handles; the description, factory and queue outlive the call.
+    let code = unsafe {
+        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
+        (api.set_latency)(fg, xell);
+        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
+        if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
+    };
+    if code != SUCCESS || chain.is_null() {
+        if let Some(destroy) = api.destroy {
+            // SAFETY: a made context with no swap chain of ours.
+            unsafe { destroy(fg) };
+        }
+        return Err(Unmade::Chain(code));
+    }
+    Ok((fg, chain))
 }
 
 /// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
@@ -421,40 +525,44 @@ pub(crate) fn swap_chain(
     // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
     // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
     unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
-    let mut fg = null_mut();
-    // SAFETY: as above.
-    if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
-        tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
-        return None;
-    }
     let flags = INIT_INVERTED_DEPTH;
-    let params = InitParams {
-        application_swap_chain: null_mut(),
-        init_flags: flags,
-        // The most the card offers (a fixed number past it is refused: "invalid argument" off Intel cards, which
-        // offer one); the multiplier asked is set below within it.
-        max_interpolated_frames: u32::MAX,
-        creation_node_mask: 0,
-        visible_node_mask: 0,
-        temp_buffer_heap: null_mut(),
-        buffer_heap_offset: 0,
-        temp_texture_heap: null_mut(),
-        texture_heap_offset: 0,
-        pipeline_library: null_mut(),
-        ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
-    };
-    let mut chain = null_mut();
-    // SAFETY: live handles; the description, factory and queue outlive the call.
-    let code = unsafe {
-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
-        (api.set_latency)(fg, xell);
-        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
-        if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
-    };
-    if code != SUCCESS || chain.is_null() {
-        tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
-        return None;
+    // On a compute queue of its own first, where its lists can be made compute ones (`crate::xefg_lists`, once its
+    // library is loaded); else on the graphics queue, as before.
+    let mut own = None;
+    if on_compute_queue()
+        && let Some((compute, fence)) = own_queue(device)
+        && crate::xefg_lists::start(device)
+    {
+        match make(api, factory, device, &compute, hwnd, desc, xell, flags) {
+            Ok(made) => {
+                tracing::info!("XeSS frame generation: interpolation on a compute queue of its own (LARP_XEFG_QUEUE=graphics: not)");
+                own = Some((made, AfterGraphics { queue: compute, fence, value: 0 }));
+            }
+            Err(Unmade::Context) => {
+                crate::xefg_lists::stop();
+                tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
+                return None;
+            }
+            Err(Unmade::Chain(code)) => {
+                crate::xefg_lists::stop();
+                tracing::warn!(code, "XeSS frame generation: its swap chain could not be made with a compute queue; trying the graphics queue");
+            }
+        }
     }
+    let ((fg, chain), after_graphics) = match own {
+        Some((made, after)) => (made, Some(after)),
+        None => match make(api, factory, device, queue, hwnd, desc, xell, flags) {
+            Ok(made) => (made, None),
+            Err(Unmade::Context) => {
+                tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
+                return None;
+            }
+            Err(Unmade::Chain(code)) => {
+                tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
+                return None;
+            }
+        },
+    };
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
@@ -519,7 +627,7 @@ pub(crate) fn swap_chain(
         multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new(), after_graphics });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -652,11 +760,24 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     }
 }
 
-/// Right before the present call: the frame's id handed to the swap chain.
-pub(crate) fn before_present() {
-    let running = held();
+/// Right before the present call: the frame's id handed to the swap chain; with the interpolation on a compute queue
+/// of its own, that queue put behind everything sent to `graphics` so far (the frame, and the copies of its depth,
+/// motion vectors and picture that its tags recorded there).
+pub(crate) fn before_present(graphics: &ID3D12CommandQueue) {
+    let mut running = held();
     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
-    let Some(r) = running.as_ref() else { return };
+    let Some(r) = running.as_mut() else { return };
+    if let Some(after) = r.after_graphics.as_mut() {
+        after.value += 1;
+        // SAFETY: live queues and a fence of one device.
+        let ordered = unsafe { graphics.Signal(&after.fence, after.value).and_then(|()| after.queue.Wait(&after.fence, after.value)) };
+        if let Err(error) = ordered {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(%error, "XeSS frame generation: its compute queue could not be put behind the graphics queue (said once)");
+            }
+        }
+    }
     let Some(api) = api() else { return };
     // SAFETY: live contexts.
     unsafe {

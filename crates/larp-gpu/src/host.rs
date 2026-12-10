@@ -15122,7 +15122,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if xefg {
-                    crate::xefg::before_present();
+                    crate::xefg::before_present(&self.queues[crate::queues::GRAPHICS]);
                 } else {
                     // A real frame (frame generation's own presents mark theirs).
                     crate::antilag::frame_type(false);
