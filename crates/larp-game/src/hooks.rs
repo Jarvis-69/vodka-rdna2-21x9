@@ -829,6 +829,8 @@ pub struct PhaseJobs {
     pub ring: usize,
     pub taken: usize,
     pub queued: usize,
+    /// The index of the last entry pushed (i32; the next goes one past it).
+    pub pushed: usize,
     /// The offset in a job of its phase's number (32 bits).
     pub id: usize,
     /// Where the title pushes onto the ring after taking its lock: `mov eax,
@@ -866,6 +868,9 @@ pub struct QueueFullCheck {
     pub old: &'static [u8],
     /// The register that holds the lock's address there: `rdi`, else `rbx`.
     pub lock_in_rdi: bool,
+    /// Whether `r14` holds the entry pushed there (a job's slot: its phase
+    /// record at +0, the phase's number at +8); else the entry is a null.
+    pub slot_in_r14: bool,
 }
 
 /// The title's statements that a range of its graphics heap (regions R2 to
@@ -1498,6 +1503,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         ring: 0x9C3_BA30,
         taken: 0x9C3_BE4C,
         queued: 0x9C3_BE50,
+        pushed: 0x9C3_BE48,
         id: 8,
         full_checks: &[
             // `frame_run_render_phases`, a barrier's nulls (one a thread).
@@ -1505,18 +1511,21 @@ const HOOKS: &[Hooks] = &[Hooks {
                 rva: 0x43C_3B46,
                 old: &[0x8B, 0x05, 0x04, 0x83, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xAE, 0x00, 0x00, 0x00],
                 lock_in_rdi: false,
+                slot_in_r14: false,
             },
             // `frame_run_render_phases`, a parallel phase's job.
             QueueFullCheck {
                 rva: 0x43C_3C7C,
                 old: &[0x8B, 0x05, 0xCE, 0x81, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xA5, 0x03, 0x00, 0x00],
                 lock_in_rdi: false,
+                slot_in_r14: true,
             },
             // The recording threads' shutdown (rva 0x43C_30F0), a null a thread.
             QueueFullCheck {
                 rva: 0x43C_3155,
                 old: &[0x8B, 0x05, 0xF5, 0x8C, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xE3, 0x00, 0x00, 0x00],
                 lock_in_rdi: true,
+                slot_in_r14: false,
             },
         ],
     }),

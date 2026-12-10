@@ -1046,6 +1046,81 @@ struct QueueRoom {
     queued: usize,
     lock_fn: extern "system" fn(usize),
     unlock_fn: extern "system" fn(usize),
+    ring: usize,
+    taken: usize,
+    pushed: usize,
+    /// The spare command-buffer chunk tokens (0: not known for the build).
+    spare: usize,
+    /// `LARP_LIGHTING_FIRST`.
+    lighting_first: bool,
+}
+
+/// The render phase of the frame's lighting (its number in a job's slot).
+const LIGHTING: u32 = 1;
+/// The fewest spare command-buffer chunk tokens with which lighting is
+/// moved to the head: a job past the fifth of its round starts with no
+/// chunk budget and lives on those tokens (a city frame never had fewer
+/// than 20; `LARP_CHUNK_TIMES`).
+const LIGHTING_FIRST_SPARE: i32 = 16;
+/// Lighting's slot as pushed this frame, and the ring index its push puts
+/// it at, until the next push moves it ([`lighting_first`]).
+static LIGHTING_SLOT: AtomicUsize = AtomicUsize::new(0);
+static LIGHTING_AT: AtomicUsize = AtomicUsize::new(0);
+/// Moves, and the ones left out: few spare tokens, already taken, at the head.
+static LIGHTING_MOVES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// With `LARP_LIGHTING_FIRST=1`, at a push onto the ring (under its lock,
+/// before the push): the lighting job pushed last time, if no thread has
+/// taken it yet, changes places with the job at the ring's head, so the
+/// next recording thread to take one takes it; and a lighting job being
+/// pushed now is noted for the next push. The title pushes a frame's 80 or
+/// so parallel jobs within 0.1 ms, lighting the 74th, and the recording
+/// threads take them in that order: lighting (10 ms, the longest) started
+/// some 12.5 ms into the round and ended it, with the other threads idle
+/// (a city Tracy capture, 757 frames). Only lighting moves: handing out
+/// every longest phase first ran the heaviest jobs together, emptied the
+/// spare chunk tokens and deadlocked (the removed `LARP_PHASE_ORDER`).
+fn lighting_first(r: &QueueRoom, slot: usize) {
+    let pending = LIGHTING_SLOT.swap(0, Ordering::Relaxed);
+    if pending != 0 {
+        let at = LIGHTING_AT.load(Ordering::Relaxed);
+        // SAFETY: the title's ring, its take index and the spare count,
+        // under the ring's lock, which the caller holds.
+        unsafe {
+            let ring = r.ring as *mut usize;
+            let head = ((r.taken as *const i32).read_volatile() + 1) as usize & 127;
+            let spare = if r.spare != 0 { (r.spare as *const i32).read_volatile() } else { i32::MAX };
+            let outcome = if ring.add(at).read_volatile() != pending {
+                2
+            } else if at == head || ring.add(head).read_volatile() == 0 {
+                3
+            } else if spare < LIGHTING_FIRST_SPARE {
+                1
+            } else {
+                let first = ring.add(head).read_volatile();
+                ring.add(head).write_volatile(pending);
+                ring.add(at).write_volatile(first);
+                0
+            };
+            let n = LIGHTING_MOVES[outcome].fetch_add(1, Ordering::Relaxed) + 1;
+            if outcome == 0 && (n == 1 || n.is_power_of_two() && n >= 1024) {
+                tracing::info!(
+                    moved = n,
+                    few_tokens = LIGHTING_MOVES[1].load(Ordering::Relaxed),
+                    taken = LIGHTING_MOVES[2].load(Ordering::Relaxed),
+                    at_head = LIGHTING_MOVES[3].load(Ordering::Relaxed),
+                    "render phases: lighting taken first (LARP_LIGHTING_FIRST)"
+                );
+            }
+        }
+    }
+    // SAFETY: the slot the title set up for this push (its phase's number
+    // at +8), and the ring's push index, under its lock.
+    if slot != 0 && unsafe { ((slot + 8) as *const u32).read_unaligned() } == LIGHTING {
+        let at = (unsafe { (r.pushed as *const i32).read_volatile() } + 1) as usize & 127;
+        LIGHTING_AT.store(at, Ordering::Relaxed);
+        LIGHTING_SLOT.store(slot, Ordering::Relaxed);
+    }
 }
 
 static QUEUE_ROOM: std::sync::OnceLock<QueueRoom> = std::sync::OnceLock::new();
@@ -1068,9 +1143,22 @@ const QUEUE_SLOTS: i32 = 128;
 /// without the entry: a dropped job was waited for for ever by the render
 /// thread, and its watchdog ended the process 30 s later (two loads of the
 /// city save, 2026-12-10). Also notes the most entries seen, said at 96,
-/// 112 and 120 of 128.
-extern "system" fn queue_room(lock: usize) {
+/// 112 and 120 of 128. `slot` is the job's slot where a phase's job is
+/// pushed (else 0): in a Tracy build, a zone "render job pushed" with the
+/// phase's number as its value, for when each phase enters the queue.
+extern "system" fn queue_room(lock: usize, slot: usize) {
+    if slot != 0 {
+        let zone = larp_tracy::zone!("render job pushed");
+        if zone.on() {
+            // SAFETY: the slot the title set up for this push (its phase's
+            // number at +8), alive for the frame.
+            zone.value(u64::from(unsafe { ((slot + 8) as *const u32).read_unaligned() }));
+        }
+    }
     let Some(r) = QUEUE_ROOM.get() else { return };
+    if r.lighting_first {
+        lighting_first(r, slot);
+    }
     // SAFETY: the title's count of queued entries, under its lock, which
     // the caller holds whenever it is read here.
     let queued = || unsafe { (r.queued as *const i32).read_volatile() };
@@ -1122,12 +1210,14 @@ extern "system" fn queue_room(lock: usize) {
 /// keeps across a call kept; the title's code then pushes as when the ring
 /// was not full (it loads what it needs again: the count and index from
 /// memory, after the call to the lock that came before).
-fn queue_room_stub(lock_in_rdi: bool) -> Vec<u8> {
+fn queue_room_stub(lock_in_rdi: bool, slot_in_r14: bool) -> Vec<u8> {
     let mut s = Vec::with_capacity(32);
     // sub rsp, 28h (the call to the stub left rsp 8 off 16).
     s.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
     // mov rcx, rdi | mov rcx, rbx
     s.extend_from_slice(if lock_in_rdi { &[0x48, 0x89, 0xF9] } else { &[0x48, 0x89, 0xD9] });
+    // mov rdx, r14 | xor edx, edx
+    s.extend_from_slice(if slot_in_r14 { &[0x4C, 0x89, 0xF2] } else { &[0x31, 0xD2] });
     // mov rax, queue_room; call rax
     s.extend_from_slice(&[0x48, 0xB8]);
     s.extend_from_slice(&(queue_room as *const () as u64).to_le_bytes());
@@ -1156,13 +1246,27 @@ pub fn phase_queue_room(blake3_hex: &str, base: usize) {
             std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.unlock_fn),
         )
     };
-    let _ = QUEUE_ROOM.set(QueueRoom { queued: base + j.queued, lock_fn, unlock_fn });
+    let spare = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.command_chunks).map_or(0, |c| base + c.spare);
+    let lighting_first = std::env::var("LARP_LIGHTING_FIRST").is_ok_and(|v| v.trim() == "1");
+    if lighting_first {
+        tracing::info!("render phases: the frame's lighting job is taken first (LARP_LIGHTING_FIRST=1)");
+    }
+    let _ = QUEUE_ROOM.set(QueueRoom {
+        queued: base + j.queued,
+        lock_fn,
+        unlock_fn,
+        ring: base + j.ring,
+        taken: base + j.taken,
+        pushed: base + j.pushed,
+        spare,
+        lighting_first,
+    });
     let mut placed = 0;
     for site in j.full_checks {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`; the bytes are whole instructions entered only at their
         // first, compared before anything is written; no title code runs yet.
-        match unsafe { larp_loader::call_stub(base + site.rva, site.old, &queue_room_stub(site.lock_in_rdi)) } {
+        match unsafe { larp_loader::call_stub(base + site.rva, site.old, &queue_room_stub(site.lock_in_rdi, site.slot_in_r14)) } {
             Ok(()) => placed += 1,
             Err(e) => tracing::warn!("hook: the render job queue's full check at title+{:#x} not placed: {e}", site.rva),
         }
