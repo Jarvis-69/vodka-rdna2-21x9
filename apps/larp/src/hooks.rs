@@ -1051,7 +1051,7 @@ struct QueueRoom {
     pushed: usize,
     /// The spare command-buffer chunk tokens (0: not known for the build).
     spare: usize,
-    /// `LARP_LIGHTING_FIRST`.
+    /// `LARP_LIGHTING_FIRST` (on unless `0`).
     lighting_first: bool,
 }
 
@@ -1069,7 +1069,7 @@ static LIGHTING_AT: AtomicUsize = AtomicUsize::new(0);
 /// Moves, and the ones left out: few spare tokens, already taken, at the head.
 static LIGHTING_MOVES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// With `LARP_LIGHTING_FIRST=1`, at a push onto the ring (under its lock,
+/// Unless `LARP_LIGHTING_FIRST=0`, at a push onto the ring (under its lock,
 /// before the push): the lighting job pushed last time, if no thread has
 /// taken it yet, changes places with the job at the ring's head, so the
 /// next recording thread to take one takes it; and a lighting job being
@@ -1247,10 +1247,11 @@ pub fn phase_queue_room(blake3_hex: &str, base: usize) {
         )
     };
     let spare = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.command_chunks).map_or(0, |c| base + c.spare);
-    let lighting_first = std::env::var("LARP_LIGHTING_FIRST").is_ok_and(|v| v.trim() == "1");
-    if lighting_first {
-        tracing::info!("render phases: the frame's lighting job is taken first (LARP_LIGHTING_FIRST=1)");
-    }
+    let lighting_first = !std::env::var("LARP_LIGHTING_FIRST").is_ok_and(|v| v.trim() == "0");
+    tracing::info!(
+        on = lighting_first,
+        "render phases: the frame's lighting job is taken first (LARP_LIGHTING_FIRST=0: the title's order)"
+    );
     let _ = QUEUE_ROOM.set(QueueRoom {
         queued: base + j.queued,
         lock_fn,
