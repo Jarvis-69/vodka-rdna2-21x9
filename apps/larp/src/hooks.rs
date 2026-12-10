@@ -1110,6 +1110,140 @@ pub fn phase_order(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's ring of parallel render-phase jobs, for [`queue_room`].
+struct QueueRoom {
+    queued: usize,
+    lock_fn: extern "system" fn(usize),
+    unlock_fn: extern "system" fn(usize),
+}
+
+static QUEUE_ROOM: std::sync::OnceLock<QueueRoom> = std::sync::OnceLock::new();
+
+/// The most entries the ring held at a push so far, the pushes that found it
+/// full, and the microseconds they waited in all.
+static QUEUE_PEAK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUEUE_FULL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The ring's capacity (the title's `cmp eax, 80h`).
+const QUEUE_SLOTS: i32 = 128;
+
+/// Called (through a stub, [`queue_room_stub`]) where the title has taken
+/// the ring's lock to push an entry and is about to check whether the ring
+/// is full, with the lock's address. Returns with the lock held and room
+/// for the entry: while the ring is full the lock is let go, the thread
+/// yields (then sleeps a millisecond at a time) and takes the lock again,
+/// so the recording threads can take entries. The title's own code went on
+/// without the entry: a dropped job was waited for for ever by the render
+/// thread, and its watchdog ended the process 30 s later (two loads of the
+/// city save, 2026-12-10). Also notes the most entries seen, said at 96,
+/// 112 and 120 of 128.
+extern "system" fn queue_room(lock: usize) {
+    let Some(r) = QUEUE_ROOM.get() else { return };
+    // SAFETY: the title's count of queued entries, under its lock, which
+    // the caller holds whenever it is read here.
+    let queued = || unsafe { (r.queued as *const i32).read_volatile() };
+    let now = queued();
+    let was = QUEUE_PEAK.fetch_max(now, Ordering::Relaxed);
+    if now > was {
+        for mark in [96, 112, 120] {
+            if was < mark && now >= mark {
+                tracing::warn!(
+                    queued = now,
+                    "render phases: the title's job queue held {now} of its {QUEUE_SLOTS} entries at a push (a full one \
+                     drops the entry; larp waits for room instead)"
+                );
+            }
+        }
+    }
+    if now < QUEUE_SLOTS {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut turns = 0u32;
+    while queued() >= QUEUE_SLOTS {
+        (r.unlock_fn)(lock);
+        if turns < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (r.lock_fn)(lock);
+        turns += 1;
+    }
+    let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let n = QUEUE_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = QUEUE_FULL_US.fetch_add(us, Ordering::Relaxed) + us;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            times = n,
+            waited_us = us,
+            all_ms = total / 1000,
+            "render phases: the title's job queue was full ({QUEUE_SLOTS}); the push waited for room instead of \
+             dropping the entry (which hung the title's render thread)"
+        );
+    }
+}
+
+/// The stub a full check's site calls (`larp_loader::call_stub`): the lock
+/// in `rcx` from the register that holds it there, [`queue_room`] called
+/// with the stack aligned and its home space, every register the title
+/// keeps across a call kept; the title's code then pushes as when the ring
+/// was not full (it loads what it needs again: the count and index from
+/// memory, after the call to the lock that came before).
+fn queue_room_stub(lock_in_rdi: bool) -> Vec<u8> {
+    let mut s = Vec::with_capacity(32);
+    // sub rsp, 28h (the call to the stub left rsp 8 off 16).
+    s.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    // mov rcx, rdi | mov rcx, rbx
+    s.extend_from_slice(if lock_in_rdi { &[0x48, 0x89, 0xF9] } else { &[0x48, 0x89, 0xD9] });
+    // mov rax, queue_room; call rax
+    s.extend_from_slice(&[0x48, 0xB8]);
+    s.extend_from_slice(&(queue_room as *const () as u64).to_le_bytes());
+    s.extend_from_slice(&[0xFF, 0xD0]);
+    // add rsp, 28h; ret
+    s.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    s
+}
+
+/// Where the title pushes onto its ring of parallel render-phase jobs, the
+/// check for a full ring calls [`queue_room`] instead (on unless
+/// `LARP_PHASE_QUEUE_WAIT=0`). Call before the title runs.
+pub fn phase_queue_room(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_PHASE_QUEUE_WAIT").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("render phases: a full job queue drops the entry, as the title does (LARP_PHASE_QUEUE_WAIT=0)");
+        return;
+    }
+    let Some(j) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.phase_jobs) else {
+        return;
+    };
+    // SAFETY: the title's functions at those offsets of this exact image
+    // (its hash): `lock(&lock)` and `unlock(&lock)`.
+    let (lock_fn, unlock_fn) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.lock_fn),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.unlock_fn),
+        )
+    };
+    let _ = QUEUE_ROOM.set(QueueRoom { queued: base + j.queued, lock_fn, unlock_fn });
+    let mut placed = 0;
+    for site in j.full_checks {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; the bytes are whole instructions entered only at their
+        // first, compared before anything is written; no title code runs yet.
+        match unsafe { larp_loader::call_stub(base + site.rva, site.old, &queue_room_stub(site.lock_in_rdi)) } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!("hook: the render job queue's full check at title+{:#x} not placed: {e}", site.rva),
+        }
+    }
+    tracing::info!(
+        placed,
+        of = j.full_checks.len(),
+        "render phases: a push onto the title's full job queue ({QUEUE_SLOTS} entries) waits for room instead of \
+         dropping the entry (LARP_PHASE_QUEUE_WAIT=0: as the title does)"
+    );
+}
+
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 

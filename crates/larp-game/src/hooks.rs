@@ -831,6 +831,23 @@ pub struct PhaseJobs {
     pub queued: usize,
     /// The offset in a job of its phase's number (32 bits).
     pub id: usize,
+    /// Where the title pushes onto the ring after taking its lock: `mov eax,
+    /// [queued]`, `cmp eax, 80h`, `jz <full>` (17 bytes). At a full ring the
+    /// title lets the lock go and goes on without the entry: a job dropped
+    /// so is waited for for ever by the render thread, a null one leaves a
+    /// recording thread that never ends its turn.
+    pub full_checks: &'static [QueueFullCheck],
+}
+
+/// One of [`PhaseJobs::full_checks`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueueFullCheck {
+    /// Its offset in the image.
+    pub rva: usize,
+    /// The 17 bytes there.
+    pub old: &'static [u8],
+    /// The register that holds the lock's address there: `rdi`, else `rbx`.
+    pub lock_in_rdi: bool,
 }
 
 /// The title's statements that a range of its graphics heap (regions R2 to
@@ -1462,6 +1479,26 @@ const HOOKS: &[Hooks] = &[Hooks {
         taken: 0x9C3_BE4C,
         queued: 0x9C3_BE50,
         id: 8,
+        full_checks: &[
+            // `frame_run_render_phases`, a barrier's nulls (one a thread).
+            QueueFullCheck {
+                rva: 0x43C_3B46,
+                old: &[0x8B, 0x05, 0x04, 0x83, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xAE, 0x00, 0x00, 0x00],
+                lock_in_rdi: false,
+            },
+            // `frame_run_render_phases`, a parallel phase's job.
+            QueueFullCheck {
+                rva: 0x43C_3C7C,
+                old: &[0x8B, 0x05, 0xCE, 0x81, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xA5, 0x03, 0x00, 0x00],
+                lock_in_rdi: false,
+            },
+            // The recording threads' shutdown (rva 0x43C_30F0), a null a thread.
+            QueueFullCheck {
+                rva: 0x43C_3155,
+                old: &[0x8B, 0x05, 0xF5, 0x8C, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xE3, 0x00, 0x00, 0x00],
+                lock_in_rdi: true,
+            },
+        ],
     }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
