@@ -16585,7 +16585,7 @@ impl Host {
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
                 if xefg {
-                    crate::xefg::before_present();
+                    crate::xefg::before_present(&self.queues[crate::queues::GRAPHICS]);
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
