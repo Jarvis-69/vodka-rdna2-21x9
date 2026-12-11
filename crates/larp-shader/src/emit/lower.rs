@@ -1061,6 +1061,30 @@ fn inline_f16(c: u8) -> u32 {
     ][usize::from(c - 240)]
 }
 
+/// The bits of inline constant `c` as a 64-bit operand reads it: the integers
+/// (128..=208) sign-extended, the floats (240..=248) as doubles, not as the f32
+/// bits a 32-bit operand reads (`s_mov_b64 s[0:1], 1.0` sets s1 to 0x3FF00000;
+/// LLVM's `getInlineImmVal64`). The hardware's 1/(2 pi) is 0x3FC45F306DC9C882,
+/// one below the nearest double.
+fn inline64(c: u8) -> Option<u64> {
+    const FLOATS: [u64; 9] = [
+        0x3FE0_0000_0000_0000,
+        0xBFE0_0000_0000_0000,
+        0x3FF0_0000_0000_0000,
+        0xBFF0_0000_0000_0000,
+        0x4000_0000_0000_0000,
+        0xC000_0000_0000_0000,
+        0x4010_0000_0000_0000,
+        0xC010_0000_0000_0000,
+        0x3FC4_5F30_6DC9_C882,
+    ];
+    match c {
+        128..=208 => crate::resource::inline(c).map(|x| i64::from(x as i32) as u64),
+        240..=248 => Some(FLOATS[usize::from(c - 240)]),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Numeric {
     Unorm,
@@ -9471,18 +9495,19 @@ impl<'a> Lower<'a> {
             l.operand(inst, op)
         };
         let sext16 = |l: &mut Self| l.s.m.i32(i32::from(imm.unwrap_or(0) as i16) as u32);
-        // Dword `h` of 64-bit source `k` (inline constants sign-extend).
+        // Dword `h` of 64-bit source `k` (inline integers sign-extend, inline
+        // floats are doubles: [`inline64`]).
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
                 }
-                Some(op) if h == 0 => l.operand(inst, op),
-                Some(Operand::Const(k)) => {
-                    let x = crate::resource::inline(*k).ok_or("a special operand")?;
-                    Ok(l.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 }))
+                Some(&Operand::Const(k)) if inline64(k).is_some() => {
+                    let x = inline64(k).expect("checked");
+                    Ok(l.s.m.i32((x >> (32 * u32::from(h))) as u32))
                 }
+                Some(op) if h == 0 => l.operand(inst, op),
                 _ => Ok(l.s.m.i32(0)),
             }
         };
@@ -14377,7 +14402,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A 64-bit source (a register pair; inline constants sign-extend).
+    /// A 64-bit source (a register pair; inline integers sign-extend, inline
+    /// floats are doubles: [`inline64`]).
     fn src64(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -14399,9 +14425,9 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
             }
-            Operand::Const(k @ 128..=208) => {
-                let x = crate::resource::inline(k).ok_or("a special operand")?;
-                Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
+            Operand::Const(k) if inline64(k).is_some() => {
+                let x = inline64(k).expect("checked");
+                Ok(self.s.m.int_const(i64t, x as i64))
             }
             _ => {
                 // Literals and the null register: zero-extended.
@@ -14433,18 +14459,7 @@ impl<'a> Lower<'a> {
             }
             Operand::Const(128) => (self.s.m.i32(0), self.s.m.i32(0)),
             Operand::Const(c @ 240..=248) => {
-                const INLINE_F64: [f64; 9] = [
-                    0.5,
-                    -0.5,
-                    1.0,
-                    -1.0,
-                    2.0,
-                    -2.0,
-                    4.0,
-                    -4.0,
-                    1.0 / std::f64::consts::TAU,
-                ];
-                let bits = INLINE_F64[(c - 240) as usize].to_bits();
+                let bits = inline64(c).expect("an inline float");
                 (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32))
             }
             // GFX10 places a 32-bit literal in the high 32 bits of a 64-bit float operand.
