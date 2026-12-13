@@ -504,7 +504,8 @@ impl Module {
 
     fn may_be_non_finite_bounded(&self, v: V, depth: u32, budget: &mut u32) -> bool {
         if *budget == 0 {
-            return false;
+            // Fail-safe: keep the legacy mul guard when the node budget is exhausted.
+            return true;
         }
         *budget -= 1;
         match v {
@@ -1977,5 +1978,24 @@ mod tests {
         assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
         assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
         let _ = m.write();
+    }
+
+    #[test]
+    fn may_be_non_finite_fails_safe_on_node_budget_exhaustion() {
+        let mut m = Module::default();
+        let bb = m.new_block();
+        let cond = m.bool(true);
+        let finite = m.f32(1.0f32.to_bits());
+
+        // Depth-4 select DAG visits 31 nodes (<= 32 budget) and proves finiteness.
+        let mut v4 = finite;
+        for _ in 0..4 {
+            v4 = m.select(bb, cond, v4, v4);
+        }
+        assert!(!m.may_be_non_finite(v4, 4));
+
+        // Depth-5 select DAG visits > 32 nodes, exhausting the budget and failing safe to true.
+        let v5 = m.select(bb, cond, v4, v4);
+        assert!(m.may_be_non_finite(v5, 5));
     }
 }
