@@ -14,6 +14,7 @@
 pub mod firstperson;
 mod host;
 pub mod joinwake;
+pub mod mapreticle;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
