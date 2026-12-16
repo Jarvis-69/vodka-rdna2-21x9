@@ -75,6 +75,14 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "超分锐化",
             "超分画面锐化强度 (关至 1.0)：DLSS 下使用 RCAS/CAS，FSR 下使用自带 RCAS。",
         ),
+        "hud_placement" => (
+            "HUD 位置",
+            "HUD 的位置：居中于 16:9 区域，或铺到屏幕边缘 (原生超宽输出)。",
+        ),
+        "hud_scale" => (
+            "HUD 缩放",
+            "整个 HUD 的大小，元素保持贴在 HUD 区域的角落 (原生超宽输出)。",
+        ),
         "upscaler_sharpener" => (
             "DLSS 锐化器",
             "DLSS 锐化滤镜：AMD RCAS (防振铃+降噪，默认) 或 AMD CAS (对比度自适应微对比度)。实时生效。",
