@@ -23,6 +23,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -395,6 +396,7 @@ impl Provider {
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
         containers(&root); // converts old containers now
+        *ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.clone());
         Ok(Provider { root })
     }
 
@@ -445,6 +447,9 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        if left_out(&self.name, "an update") {
+            return S_OK;
+        }
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -528,8 +533,66 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The benchmark save stands in for loads only while it is switched on,
+/// for the rest of the container it was loaded through, and its world
+/// ends with the next load of the user's own.
+#[cfg(test)]
+#[test]
+fn the_benchmark_save_stands_in_while_switched_on() {
+    let mut b = BenchSave::default();
+    assert_eq!(b.serve("SARC0015", true), Serve::Own, "no benchmark");
+    b.dir = Some(PathBuf::from("bench"));
+    assert_eq!(b.serve("SARC0015", true), Serve::Own, "not switched on");
+    b.armed = true;
+    assert_eq!(b.serve("SARC0000", false), Serve::Own, "a header read is no load");
+    assert_eq!(b.serve("SARC0015", true), Serve::Bench(true));
+    assert_eq!(b.serve("SARC0015", false), Serve::Bench(false), "read again through it");
+    assert_eq!(b.serve("SARC0000", false), Serve::Own, "another container");
+    assert_eq!(b.serve("SARC0000", true), Serve::Bench(true), "every load while on");
+    b.armed = false;
+    assert_eq!(b.serve("SARC0000", true), Serve::OwnAgain);
+    assert_eq!(b.loaded, None);
+    assert_eq!(b.serve("SARC0000", true), Serve::Own);
+}
+
+/// Freezing copies the newest whole save, whatever is in the folder
+/// already, and the copy reads as the save did.
+#[cfg(test)]
+#[test]
+fn freezing_copies_the_newest_whole_save() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-freeze-{}-{unique}", std::process::id()));
+    let dir = root.join("bench").join("save");
+    let big = vec![7u8; WHOLE as usize];
+    let save = |name: &str, number: u64, data: &[u8]| {
+        let blobs = [("Save Game Data", Source::Data(data)), ("Save Game Header", Source::Data(b"head"))];
+        commit(&container_dir(&root, name), number, name, name, &blobs).unwrap();
+    };
+    save("SARC0000", 3, &big);
+    std::thread::sleep(Duration::from_millis(50));
+    save("SARC0015", 9, &big);
+    std::thread::sleep(Duration::from_millis(50));
+    save("Player", 2, b"small");
+    assert!(freeze_into(&root, &dir, "today").unwrap().starts_with("SARC0015 v9, frozen today"));
+    std::thread::sleep(Duration::from_millis(50));
+    save("SARC0000", 4, &big[1..]);
+    let what = freeze_into(&root, &dir, "later").unwrap();
+    let frozen = frozen(&dir);
+    let source = source(&dir);
+    let data = frozen.as_ref().map(|v| std::fs::read(v.blob(0)).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(what, "SARC0000 v4, frozen later");
+    assert_eq!(source, what);
+    let frozen = frozen.expect("the copy reads");
+    assert_eq!((frozen.name.as_str(), frozen.blobs.len()), ("SARC0000", 2));
+    assert_eq!(data.map(|d| d.len()), Some(WHOLE as usize - 1));
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
+    if left_out(name, "a deletion") {
+        return S_OK;
+    }
     let _saves = saves_lock();
     let dir = container_dir(root, name);
     match current_named(&dir, name) {
@@ -546,8 +609,13 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
-/// The container the title last read a save's worth of (256 KiB or more):
-/// its name, display name and version, for the benchmark's results
+/// A read of this much or more is the title loading a save: a whole save
+/// is about 400 KiB, the profile and the settings a few KiB.
+const WHOLE: u64 = 256 << 10;
+
+/// The save the title last loaded (a read of [`WHOLE`] or more): its
+/// container's name, display name and version, or the benchmark save's
+/// description after [`BENCH_SAVE`]; for the benchmark's results
 /// (`gameinput` `bench`), so a run from another save stands out.
 static LOADED: Mutex<Option<String>> = Mutex::new(None);
 
@@ -556,13 +624,254 @@ pub(crate) fn last_loaded() -> Option<String> {
     LOADED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Reads the named blobs (all of them for `None`) of a container.
+/// How [`last_loaded`] begins when the title loaded the benchmark save.
+pub(crate) const BENCH_SAVE: &str = "benchmark save";
+
+/// The provider folder the title opened last, where [`freeze`] looks.
+static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The benchmark save (`gameinput` `bench`, `LARP_BENCH`): a copy of one
+/// whole save in a folder of its own (Ctrl+F11, [`freeze`]), which stands
+/// in for the next save the title loads while it is switched on
+/// (Shift+F11, [`toggle_bench_save`]), so every run starts at the same
+/// place, hour and weather whatever the user's own saves hold. Once the
+/// title has loaded it, nothing is written (updates, deletions) until the
+/// title loads a save of the user's own: the title's autosaves would
+/// otherwise put the benchmark's world over the user's progress.
+#[derive(Debug, Default)]
+struct BenchSave {
+    /// The benchmark save's folder; none: no benchmark.
+    dir: Option<PathBuf>,
+    /// Whether the next whole save the title loads is the benchmark save.
+    armed: bool,
+    /// The container the title loaded the benchmark save through, while
+    /// its world is the benchmark save's.
+    loaded: Option<String>,
+}
+
+/// What a read of a container gets ([`BenchSave::serve`]).
+#[derive(Debug, PartialEq)]
+enum Serve {
+    /// The container's own blobs.
+    Own,
+    /// The container's own blobs, and the benchmark's world is over: a
+    /// save of the user's own is loaded.
+    OwnAgain,
+    /// The benchmark save's blobs: the title loads it now (`true`), or
+    /// reads again the container it loaded it through.
+    Bench(bool),
+}
+
+impl BenchSave {
+    /// What a read of container `name` gets, `whole` when it is a whole
+    /// save (a load).
+    fn serve(&mut self, name: &str, whole: bool) -> Serve {
+        if self.dir.is_none() {
+            Serve::Own
+        } else if whole && self.armed {
+            self.loaded = Some(name.to_owned());
+            Serve::Bench(true)
+        } else if whole {
+            if self.loaded.take().is_some() { Serve::OwnAgain } else { Serve::Own }
+        } else if self.loaded.as_deref() == Some(name) {
+            Serve::Bench(false)
+        } else {
+            Serve::Own
+        }
+    }
+}
+
+static BENCH: Mutex<BenchSave> = Mutex::new(BenchSave { dir: None, armed: false, loaded: None });
+
+fn bench() -> std::sync::MutexGuard<'static, BenchSave> {
+    BENCH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The benchmark save's description, in its folder.
+const SOURCE: &str = "source.txt";
+
+/// Turns the benchmark save on, kept in `dir` (`LARP_BENCH`).
+pub(crate) fn set_bench_dir(dir: PathBuf) {
+    bench().dir = Some(dir);
+}
+
+/// A version's folder name, `v<N>`.
+fn numbered(v: &Version) -> String {
+    v.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The benchmark save in `dir` as a version: its blobs as frozen.
+fn frozen(dir: &Path) -> Option<Version> {
+    let mut names = parse_manifest(&std::fs::read(dir.join(MANIFEST)).ok()?)?;
+    let blobs = names.split_off(2);
+    let [name, display] = <[String; 2]>::try_from(names).ok()?;
+    Some(Version { dir: dir.to_path_buf(), highest: 0, name, display, blobs })
+}
+
+/// What the benchmark save in `dir` is (its [`SOURCE`]).
+fn source(dir: &Path) -> String {
+    let text = std::fs::read_to_string(dir.join(SOURCE)).unwrap_or_default();
+    let text = text.trim();
+    if text.is_empty() { "a frozen save".to_owned() } else { text.to_owned() }
+}
+
+/// What the benchmark save is, when there is one.
+pub(crate) fn bench_save() -> Option<String> {
+    let dir = bench().dir.clone()?;
+    frozen(&dir).map(|_| source(&dir))
+}
+
+/// Ctrl+F11: the save the title wrote last (the newest whole save of the
+/// provider it opened) becomes the benchmark save, in place of the one
+/// there; `stamp` dates it. What it is, or why not.
+pub(crate) fn freeze(stamp: &str) -> Result<String, String> {
+    let dir = bench().dir.clone().ok_or("the benchmark is off")?;
+    let root = ROOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let root = root.ok_or("the game has not opened its saves yet")?;
+    let what = freeze_into(&root, &dir, stamp)?;
+    tracing::info!(dir = %dir.display(), save = %what, "game save: frozen as the benchmark save");
+    Ok(what)
+}
+
+/// Copies the newest whole save under provider folder `root` to `dir`, in
+/// place of what is there, with its [`SOURCE`] (dated `stamp`): that.
+fn freeze_into(root: &Path, dir: &Path, stamp: &str) -> Result<String, String> {
+    // Under the lock: an update removes the version it replaces.
+    let _saves = saves_lock();
+    let modified = |v: &Version| std::fs::metadata(v.dir.join(MANIFEST)).and_then(|m| m.modified()).ok();
+    let newest = containers(root)
+        .into_iter()
+        .filter_map(|(name, d)| current_named(&d, &name).ok().flatten())
+        .filter(|v| v.sizes().iter().map(|(_, s)| s).sum::<u64>() >= WHOLE)
+        .max_by_key(modified)
+        .ok_or("no save found")?;
+    let what = format!("{} {}, frozen {stamp}", newest.name, numbered(&newest));
+    let staged = dir.with_extension("new");
+    let old = dir.with_extension("old");
+    let copy = || -> std::io::Result<()> {
+        let _ = std::fs::remove_dir_all(&staged);
+        std::fs::create_dir_all(&staged)?;
+        for i in 0..newest.blobs.len() {
+            std::fs::copy(newest.blob(i), staged.join(i.to_string()))?;
+        }
+        let names: Vec<&str> = newest.blobs.iter().map(String::as_str).collect();
+        std::fs::write(staged.join(MANIFEST), manifest(&newest.name, &newest.display, &names))?;
+        std::fs::write(staged.join(SOURCE), format!("{what}\n"))?;
+        let _ = std::fs::remove_dir_all(&old);
+        if dir.exists() {
+            std::fs::rename(dir, &old)?;
+        }
+        std::fs::rename(&staged, dir)?;
+        let _ = std::fs::remove_dir_all(&old);
+        Ok(())
+    };
+    copy().map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(what)
+}
+
+/// What Shift+F11 did.
+#[derive(Debug)]
+pub(crate) enum Toggled {
+    /// The next save the title loads is the benchmark save (what it is).
+    On(String),
+    /// Loads are the user's own saves again; `loaded`: the title's world is
+    /// still the benchmark save's, and nothing is saved until a save of the
+    /// user's own is loaded.
+    Off { loaded: bool },
+}
+
+/// Shift+F11: switches the benchmark save on or off for the next loads;
+/// on only when there is one.
+pub(crate) fn toggle_bench_save() -> Result<Toggled, String> {
+    {
+        let mut b = bench();
+        if b.armed {
+            b.armed = false;
+            return Ok(Toggled::Off { loaded: b.loaded.is_some() });
+        }
+    }
+    let what = bench_save().ok_or("there is none yet: Ctrl+F11 freezes the last save")?;
+    bench().armed = true;
+    tracing::info!(save = %what, "game save: the next save loaded is the benchmark save");
+    Ok(Toggled::On(what))
+}
+
+/// Whether `what` (of container `name`) is left out: the benchmark save
+/// is loaded ([`BenchSave`]).
+fn left_out(name: &str, what: &str) -> bool {
+    let out = bench().loaded.is_some();
+    if out {
+        tracing::info!(container = name, "game save: {what} left out, the benchmark save is loaded");
+    }
+    out
+}
+
+/// The benchmark save in place of container `name`'s blobs `names`, and
+/// what it is, when it stands in ([`BenchSave::serve`]); says so on the
+/// output when the title loads it, and when the title loads a save of the
+/// user's own after it.
+fn stand_in(name: &str, whole: bool, names: &[String]) -> Option<(Version, String)> {
+    let mut b = bench();
+    let fresh = match b.serve(name, whole) {
+        Serve::Own => return None,
+        Serve::OwnAgain => {
+            drop(b);
+            tracing::info!(container = name, "game save: a save of the user's own loaded, saving again");
+            larp_gpu::bench::say(
+                &["Your own save is loaded".to_owned(), "Saving again".to_owned()],
+                Duration::from_secs(8),
+            );
+            return None;
+        }
+        Serve::Bench(fresh) => fresh,
+    };
+    let dir = b.dir.clone()?;
+    let Some(version) = frozen(&dir).filter(|v| names.iter().all(|n| v.blobs.contains(n))) else {
+        if fresh {
+            b.loaded = None;
+        }
+        tracing::warn!(
+            dir = %dir.display(),
+            container = name,
+            "game save: the benchmark save is missing or lacks a blob the game reads; its own save read"
+        );
+        return None;
+    };
+    drop(b);
+    let what = source(&dir);
+    if fresh {
+        tracing::info!(
+            container = name,
+            save = %what,
+            "game save: the benchmark save loaded in its place; nothing is saved until a save of the user's own is loaded"
+        );
+        larp_gpu::bench::say(
+            &[
+                "Benchmark save loaded".to_owned(),
+                what.clone(),
+                "Nothing is saved until you load your own save".to_owned(),
+                "F11 once the world shows: the run".to_owned(),
+            ],
+            Duration::from_secs(15),
+        );
+    }
+    Some((version, what))
+}
+
+/// Reads the named blobs (all of them for `None`) of a container; the
+/// benchmark save's in its place when it stands in ([`stand_in`]).
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
-    let version = current_named(&c.dir, &c.name)
+    let own = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
-    let names = names.unwrap_or_else(|| version.blobs.clone());
+    let names = names.unwrap_or_else(|| own.blobs.clone());
+    let size: u64 = own.sizes().iter().filter(|(n, _)| names.contains(n)).map(|(_, s)| s).sum();
+    let whole = size >= WHOLE;
+    let (version, what) = match stand_in(&c.name, whole, &names) {
+        Some((frozen, what)) => (frozen, Some(what)),
+        None => (own, None),
+    };
     let blobs: Result<Vec<(String, Vec<u8>)>, HRESULT> = names
         .into_iter()
         .map(|name| {
@@ -571,11 +880,12 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
             Ok((name, data))
         })
         .collect();
-    if let Ok(read) = &blobs
-        && read.iter().map(|(_, data)| data.len()).sum::<usize>() >= 256 << 10
-    {
-        let at = version.dir.file_name().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
-        *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{} \"{}\" {at}", c.name, version.display));
+    if whole && blobs.is_ok() {
+        let loaded = match what {
+            Some(what) => format!("{BENCH_SAVE} ({what})"),
+            None => format!("{} \"{}\" {}", c.name, version.display, numbered(&version)),
+        };
+        *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(loaded);
     }
     blobs
 }

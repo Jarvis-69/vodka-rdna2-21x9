@@ -30,6 +30,12 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Record>> {
     RECORD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The build, as the F9 panel names it (`LARP_VERSION`: the tag the
+/// sources were at, or `LARP_RELEASE_VERSION`), when it was named.
+pub fn build() -> Option<&'static str> {
+    option_env!("LARP_VERSION")
+}
+
 /// Starts a measurement (a running one starts over).
 pub fn start() {
     *lock() = Some(Record { times: Vec::with_capacity(1 << 14), busy: Vec::new() });
@@ -70,7 +76,7 @@ pub(crate) fn second(busy_percent: f64) {
 /// panel's title.
 pub fn say(lines: &[String], shown: Duration) {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    let columns = lines.iter().map(|l| crate::overlay::display_width(l)).max().unwrap_or(0).clamp(20, 72) as u16;
+    let columns = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).clamp(20, 96) as u16;
     let rows = lines
         .iter()
         .enumerate()
@@ -106,6 +112,9 @@ pub struct Summary {
     pub shown_each: u32,
     /// The card's average busy share in percent, if it was measured.
     pub card_busy: Option<f64>,
+    /// The title's frames in each whole second of the measurement (a frame
+    /// counts in the second it ends in; the last part second is left out).
+    pub by_second: Vec<u32>,
 }
 
 impl Summary {
@@ -123,6 +132,17 @@ impl Summary {
             let sum: u64 = slowest_first[..n].iter().map(|&t| u64::from(t)).sum();
             rate(sum as f64 / n as f64)
         };
+        let mut by_second: Vec<u32> = Vec::new();
+        let mut at = 0u64;
+        for &t in times {
+            at += u64::from(t);
+            let i = (at.saturating_sub(1) / 1_000_000) as usize;
+            if by_second.len() <= i {
+                by_second.resize(i + 1, 0);
+            }
+            by_second[i] += 1;
+        }
+        by_second.truncate((total / 1_000_000) as usize);
         Summary {
             frames: times.len(),
             seconds,
@@ -133,6 +153,7 @@ impl Summary {
             below_20: times.iter().filter(|&&t| t > 50_000).count(),
             shown_each: shown_each.max(1),
             card_busy: (!busy.is_empty()).then(|| busy.iter().map(|&b| f64::from(b)).sum::<f64>() / busy.len() as f64),
+            by_second,
         }
     }
 }
@@ -150,6 +171,7 @@ mod tests {
         assert!((s.low_1 - 50.0).abs() < 1e-9 && (s.low_01 - 50.0).abs() < 1e-9);
         assert_eq!(s.below_20, 0);
         assert_eq!(s.card_busy, None);
+        assert_eq!(s.by_second, vec![50; 6]);
     }
 
     #[test]
@@ -168,8 +190,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_stall_leaves_seconds_without_frames() {
+        // Half a second of frames, a stall of 2.5 s, then a second of frames.
+        let mut times = vec![10_000u32; 50];
+        times.push(2_500_000);
+        times.extend([10_000; 100]);
+        let s = Summary::of(&times, &[], 1);
+        assert_eq!(s.by_second, vec![50, 0, 1, 100]);
+    }
+
+    #[test]
     fn nothing_measured_says_zero() {
         let s = Summary::of(&[], &[], 0);
         assert_eq!((s.frames, s.average, s.low_1, s.slowest, s.shown_each), (0, 0.0, 0.0, 0.0, 1));
+        assert!(s.by_second.is_empty());
     }
 }
