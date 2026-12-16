@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.1 — RT hang fixes, 8–10 GB VRAM paging, weapon-draw stutter fix, FSR/XeSS frame generation, hardware presets, Mods/Script Hooks and Diagnostic Mode
+
+The release build of 1.4.1-pre.4: the same code, with the launcher at version 1.4.1. It brings together everything in 1.4.1-pre.1 to 1.4.1-pre.4 below:
+
+- **Ray tracing**: no more random RT page-fault hangs (`0x887A0006`) or first-frame AMD RT build hangs; warm-start Frame 0 `STATUS_NO_MEMORY` crashes are guarded by a low-4 GiB address reservation (pre.1).
+- **8–10 GB cards**: texture streaming can shed more VRAM when over the OS budget, and slab and idle heaps are trimmed sooner, so over-budget slideshows and multi-second hitches recover (pre.1).
+- **RDNA 2/3 shader and upscaler fixes**, FSR frame generation HUD-less 4-frame ring, FSR/XeSS improvements, hardware-gated graphics presets, Mods & Script Hooks manager, automatic shader sync, Diagnostic Mode with crash minidumps (pre.2).
+- **No green frame after skipped intro movies**, Auto picks XeSS frame generation on AMD, FSR frame generation pauses at speed, and demand-boosted list translators (pre.3).
+- **No stutter when drawing a weapon in gunfights**, striped view locks on by default, and an optional indirect mesh guard for RX 7900 XT hangs (pre.4).
+
 ## 1.4.1-pre.4 — Weapon-draw stutter fix in gunfights and an indirect mesh guard
 
 - **No more stutter when drawing a weapon in gunfights**: a burst of buffer views written at once (drawing a weapon, the start of a firefight) used to be remade one at a time under the heap pass's lock, stalling the frame. When a pass has 64 or more views to remake, helper threads (half the CPU cores, 2–6) now remake them alongside the pass's own thread. `LARP_HEAP_PASS_HELPERS=0` turns this off; a number sets the thread count. Striped view locks are now on by default (`LARP_VIEW_STRIPES=0` restores the single lock), and the change log between passes holds 32,768 entries, so a large burst no longer falls back to scanning every slot.
@@ -126,7 +136,7 @@
 - **No dark outlines above trees** (larp PR #3535; on for AMD except RX 6000).
 - **Frame generation**: no more 5 fps lock (Anti-Lag 2 pauses while frame generation runs); no crash in AMD's frame generation library after a GPU reset.
 - **Ultrawide**: 5120x1440, 3840x1600, 3440x1440 and 2560x1080 in the Resolution list; the Ultrawide toggle no longer crashes at start.
-- AMD stability fixes from ReVictory-RDNA3 (sparse unmaps after copies, barrier scopes, ray-tracing index sizes). Contributions: FSR FG version choice (#6), even frame pacing (#7), RT dispatch guard (#8), all opt-in.
+- AMD stability fixes (sparse unmaps after copies, barrier scopes, ray-tracing index sizes). Contributions: FSR FG version choice (#6), even frame pacing (#7), RT dispatch guard (#8), all opt-in.
 
 ## 1.1.0 — AMD Anti-Lag 2
 
