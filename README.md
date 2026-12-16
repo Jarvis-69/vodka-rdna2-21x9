@@ -137,6 +137,18 @@ If the minimap or text distorts when the camera moves at 3840×2160, try `$env:L
 
 This option reserves an additional 64 MiB for the title's back buffers at 3840×2160, plus the presenter's copy of the overlay. It stays active for the session even if you toggle FG off. Unset the variable and restart to restore the stock layout. Other output sizes keep their existing layout.
 
+### FSR 3.1 frame generation fixes: the car, its shadow, the screen edges
+
+Ported from larp-amd (c0ldpiston, P2xe1). While an FSR 3.1 frame generation context is made, AMD's disocclusion and interpolation passes in the shipped `amd_fidelityfx_framegeneration_dx12.dll` 4.0.2.4555 are swapped for patched builds of FidelityFX SDK v2.4.0 (`patches/fsr3-*.patch`, compiled by `crates/larp-gpu/build.rs` with dxc; the SDK files are fetched once with curl, or read from `LARP_FFX_DIR`, see `patches/README.md`). FSR 4's ML generator is left alone. If the DLL's passes are not recognised, AMD's are used and the log says so.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LARP_FG_CAR_FIX` | on | The player's car is marked each frame from the depth and motion vectors; road the car hid in one real frame takes its colour from the other, so the car is not smeared across the road behind it. |
+| `LARP_FG_CAR_SHADOW` | on | With the car fix: the shadow's edge next to the car is not drawn twice at speed. |
+| `LARP_FG_EDGE_FIX` | on | Removes the smeared band along the screen's edges while the camera moves. |
+
+`0`, `off`, `false` or `no` turns each one off. The car's mark is recorded on the layer's own list, so the car fix and its shadow need the layer's pacing (`LARP_FSR_FG_PROXY=0`): under AMD's swap chain the generation runs later from AMD's own queue, and only the edge fix applies. With the car fix on, `LARP_FG_PAUSE_SPEED=0` keeps frame generation on while driving.
+
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
 On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–4×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:

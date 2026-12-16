@@ -65,6 +65,7 @@ pub mod ffx;
 pub mod fsr;
 pub mod xess;
 pub mod xefg;
+mod fgcar;
 mod fsrfg;
 mod fgcadence;
 mod fgspeed;

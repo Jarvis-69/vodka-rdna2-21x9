@@ -31,9 +31,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`); blake3 checks the FidelityFX sources.
 [build-dependencies]
 cc = "1"
+blake3.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
