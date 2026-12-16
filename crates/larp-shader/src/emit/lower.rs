@@ -344,8 +344,17 @@ pub fn promote_bindings_enabled() -> bool {
     if PROMOTE_CBVS_DISABLED.with(|c| c.get()) {
         return false;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
+    // vodka-rdna2-21x9: unset, promotion stays off on an AMD host (black 16x16 blocks over
+    // water and sun tiles on Radeon, and the replacement pack used here has no promoted
+    // sidecars); `LARP_PROMOTE_BINDINGS=1` turns it on, `0` off, on any host.
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_PROMOTE_BINDINGS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|_| env_switch_on("LARP_PROMOTE_BINDINGS"))
+    });
+    asked.unwrap_or_else(|| !host_is_amd())
 }
 
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
