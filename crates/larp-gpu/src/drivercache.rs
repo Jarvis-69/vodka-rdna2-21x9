@@ -24,10 +24,15 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
-/// Called from periodic host maintenance. Scans and trims on its own worker.
+/// Called from periodic host maintenance. Scans and trims on its own worker, on an NVIDIA
+/// host only: no other driver maps a `DXCache`, so elsewhere the walks of the address space
+/// would find nothing (five of them on a Radeon, as VODKA 0.7.6 gates it too).
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        if !larp_shader::emit::host_nvidia() {
+            return;
+        }
         let Some((every, trim)) = switch() else {
             return;
         };

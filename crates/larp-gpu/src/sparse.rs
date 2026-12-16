@@ -606,13 +606,14 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
 /// A span a list holds, as [`Span::chunks`] gives it: the buffer's id, its first and last chunk.
 pub(crate) type SpanRef = (u64, u32, u32);
 
-/// `LARP_SPARSE_CHECK` (on unless `0` or `off`): before a submission's lists go to the card,
-/// [`check`] looks at every chunk of a reserved buffer they hold a span of. It only logs.
+/// `LARP_SPARSE_CHECK` (off unless `1` or `on`; a diagnostic for RX 9070 XT hangs): before a
+/// submission's lists go to the card, [`check`] looks at every chunk of a reserved buffer they
+/// hold a span of. It only logs, and costs the submitting thread a walk of every list's spans.
 pub(crate) fn check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_SPARSE_CHECK")
-            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
         if on {
             tracing::info!(
                 "sparse check (LARP_SPARSE_CHECK): every reserved chunk a submitted list holds is checked mapped \
