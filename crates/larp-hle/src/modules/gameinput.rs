@@ -43,6 +43,7 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod bench;
 mod script;
 mod sdl;
 mod stats;
@@ -992,7 +993,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(bench::wrap(script::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

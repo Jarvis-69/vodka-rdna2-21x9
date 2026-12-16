@@ -546,6 +546,16 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
+/// The container the title last read a save's worth of (256 KiB or more):
+/// its name, display name and version, for the benchmark's results
+/// (`gameinput` `bench`), so a run from another save stands out.
+static LOADED: Mutex<Option<String>> = Mutex::new(None);
+
+/// What [`LOADED`] holds.
+pub(crate) fn last_loaded() -> Option<String> {
+    LOADED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
@@ -553,14 +563,21 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
+    let blobs: Result<Vec<(String, Vec<u8>)>, HRESULT> = names
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
             let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
-        .collect()
+        .collect();
+    if let Ok(read) = &blobs
+        && read.iter().map(|(_, data)| data.len()).sum::<usize>() >= 256 << 10
+    {
+        let at = version.dir.file_name().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{} \"{}\" {at}", c.name, version.display));
+    }
+    blobs
 }
 
 /// One blob as the public API lays it out: name, size, data.

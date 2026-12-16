@@ -25,6 +25,7 @@ mod heappass;
 mod askwhy;
 mod texheap;
 mod barriers;
+pub mod bench;
 mod byteviews;
 mod cullfirst;
 pub mod nvprofile;

@@ -183,6 +183,8 @@ The launcher's **PC Setup** page (opened once on first start) checks the usual c
 
 Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`) to play at your monitor's own resolution: 21:9, 32:9 or any other shape, with the HUD and menus laid out for it and the loading art fitted. It is [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) by **outcome**, built into `vodka.exe` (no `dxgi.dll` needed). Its options (a fixed `res_x`/`res_y` instead of the monitor's, `fov_scale`, `hud_scale`, `disable_upscaling`, ...) are in `ultrawide\uw-options.ini` beside `vodka.exe`, created on the first start with it on. Off by default; 16:9 players need nothing.
 
+**Native 21:9 and 32:9 output (from larpcity/larp):** with the Ultrawide toggle off, a 3440x1440 or 5120x1440 Resolution is drawn natively by the layer instead: the 3D picture at the full width, the interface on the title's 16:9 stage, the cinematic strips left out (#1266). With `LARP_EXPERIMENTAL_VIRTUAL_HUD=1` (Series X) the F10 options `hud_placement` (`centered`, `screen edges`) and `hud_scale` (100 %, 125 %, 150 %) move and size the whole HUD, the minimap included, and the world map's idle reticle stays in its place. The title starts on the largest stage and takes the chosen one at a frame reset once 1800 frames have run (30 to 60 s of play). The toggle keeps VI-Ultrawide; the two are never on together.
+
 **16:10 monitors:** pick a 16:10 size in the launcher's Resolution list (3840x2400, 2560x1600, 1920x1200, 1680x1050 or 1280x800), or set `LARP_RESOLUTION` to one. The title's own mode list is 16:9 only, so these sizes start VI-Ultrawide's resolution, aspect and UI patches at the size you picked, with or without the Ultrawide toggle. `uw-options.ini` is not used with a 16:10 Resolution; VODKA sizes the back buffers and memory pools for the 16:10 output itself. Going back to a 16:9 size or Auto later is fine: a 16:10 size the game saved is put back to the 16:9 size inside it when the patches are not on.
 
 ### Native PC Keyboard & Mouse Controls
@@ -192,6 +194,12 @@ VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boa
 > **In-game preset:** Set the game's in-game controller scheme (**Pause → Settings → Controls**) to **`Classic`** (the game's stock default on fresh saves) so `Shift` = Sprint, `Ctrl` = Crouch, `Space` = Jump/Handbrake, `R` = Reload, `Q` = Cover, and PC key-cap prompts match out of the box.
 
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
+
+### Benchmark (F11)
+
+`LARP_BENCH=<route file>` turns on an in-game benchmark that runs the same way every time. Load the same save, leave the controls alone and press **F11**: the route plays timed pad inputs (the default one stands still, turns the camera, then walks forward, 75 s in all) while your own pads and keys are ignored, and every one of the game's frames is counted from its `measure` line to its `end` line. F11 again cancels. The results show at the top of the screen for 20 s and are saved beside the route (or in `LARP_BENCH_OUT`): one `bench-<date>.txt` per run and a line in `results.csv` with the average, the slowest 1 % and 0.1 % of frames, the frames below 20 FPS and the card's busy share, all in FPS. `LARP_BENCH_LABEL` names the build in both, and the save the game last loaded is written too, so a run from another save stands out.
+
+A missing route file is written with the default route. Its lines are `LARP_INPUT_SCRIPT`'s steps in seconds since F11 (`press`, `down`, `up`, `stick`, `trigger`), plus `<seconds>s measure` and `<seconds>s end`. With frame generation on, the average is the game's own frames; the shown rate is next to it.
 
 ### Deferring upscaler changes
 

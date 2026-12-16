@@ -1,0 +1,175 @@
+//! The benchmark's measurement (`larp-hle` gameinput `bench`, started with
+//! F11): every time between the title's presents from [`start`] to
+//! [`stop`], and the card's busy share at each report line, summed up in
+//! frames per second ([`Summary`]). The panel at the top of the output
+//! says when it starts and what it found ([`say`]), and hides itself after
+//! a while.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Whether a measurement runs: the one thing a present reads otherwise.
+static ON: AtomicBool = AtomicBool::new(false);
+
+struct Record {
+    /// Microseconds between presents.
+    times: Vec<u32>,
+    /// The card's busy share, in percent, at each report line.
+    busy: Vec<f32>,
+}
+
+static RECORD: Mutex<Option<Record>> = Mutex::new(None);
+
+/// When the panel [`say`] showed goes away, in milliseconds after [`EPOCH`]
+/// (0: none shows).
+static PANEL_UNTIL: AtomicU64 = AtomicU64::new(0);
+static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+fn lock() -> std::sync::MutexGuard<'static, Option<Record>> {
+    RECORD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts a measurement (a running one starts over).
+pub fn start() {
+    *lock() = Some(Record { times: Vec::with_capacity(1 << 14), busy: Vec::new() });
+    ON.store(true, Ordering::Release);
+}
+
+/// Ends the measurement: what it found, `None` if none ran.
+pub fn stop() -> Option<Summary> {
+    ON.store(false, Ordering::Release);
+    let record = lock().take()?;
+    Some(Summary::of(&record.times, &record.busy, 1 + crate::dlssfg::generated_each()))
+}
+
+/// The time between two of the title's presents (`host`'s frame count).
+pub(crate) fn note(us: u64) {
+    if ON.load(Ordering::Relaxed)
+        && let Some(record) = lock().as_mut()
+    {
+        record.times.push(us.min(u64::from(u32::MAX)) as u32);
+    }
+    let until = PANEL_UNTIL.load(Ordering::Relaxed);
+    if until != 0 && EPOCH.elapsed().as_millis() as u64 >= until && PANEL_UNTIL.swap(0, Ordering::Relaxed) != 0 {
+        crate::overlay::hide_top();
+    }
+}
+
+/// The card's busy share at a report line (`host`), when known.
+pub(crate) fn second(busy_percent: f64) {
+    if ON.load(Ordering::Relaxed)
+        && busy_percent.is_finite()
+        && let Some(record) = lock().as_mut()
+    {
+        record.busy.push(busy_percent as f32);
+    }
+}
+
+/// Shows `lines` at the top of the output for `shown`, the first as the
+/// panel's title.
+pub fn say(lines: &[String], shown: Duration) {
+    use crate::overlay::{Band, Panel, Row, Span, Tone};
+    let columns = lines.iter().map(|l| crate::overlay::display_width(l)).max().unwrap_or(0).clamp(20, 72) as u16;
+    let rows = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| Row {
+            band: if i == 0 { Band::Title } else { Band::Plain },
+            spans: vec![Span { column: 0, text: line.clone(), tone: if i == 0 { Tone::Heading } else { Tone::Text } }],
+        })
+        .collect();
+    let until = (EPOCH.elapsed() + shown).as_millis() as u64;
+    crate::overlay::show_at_top(Panel { columns, rows });
+    PANEL_UNTIL.store(until.max(1), Ordering::Relaxed);
+}
+
+/// What a measurement found, in frames per second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    /// The title's frames measured.
+    pub frames: usize,
+    /// Their times together, in seconds.
+    pub seconds: f64,
+    /// The title's frames a second over the whole measurement.
+    pub average: f64,
+    /// The rate of the slowest 1 % of frames (their average time).
+    pub low_1: f64,
+    /// The rate of the slowest 0.1 % of frames.
+    pub low_01: f64,
+    /// The slowest frame's rate.
+    pub slowest: f64,
+    /// Frames slower than 20 a second.
+    pub below_20: usize,
+    /// Frames shown for each of the title's (1 + those frame generation
+    /// adds).
+    pub shown_each: u32,
+    /// The card's average busy share in percent, if it was measured.
+    pub card_busy: Option<f64>,
+}
+
+impl Summary {
+    fn of(times: &[u32], busy: &[f32], shown_each: u32) -> Summary {
+        let total: u64 = times.iter().map(|&t| u64::from(t)).sum();
+        let seconds = total as f64 / 1e6;
+        let rate = |us: f64| if us > 0.0 { 1e6 / us } else { 0.0 };
+        let mut slowest_first = times.to_vec();
+        slowest_first.sort_unstable_by(|a, b| b.cmp(a));
+        let low = |share: f64| {
+            if slowest_first.is_empty() {
+                return 0.0;
+            }
+            let n = ((slowest_first.len() as f64 * share).ceil() as usize).clamp(1, slowest_first.len());
+            let sum: u64 = slowest_first[..n].iter().map(|&t| u64::from(t)).sum();
+            rate(sum as f64 / n as f64)
+        };
+        Summary {
+            frames: times.len(),
+            seconds,
+            average: if seconds > 0.0 { times.len() as f64 / seconds } else { 0.0 },
+            low_1: low(0.01),
+            low_01: low(0.001),
+            slowest: slowest_first.first().map_or(0.0, |&t| rate(f64::from(t))),
+            below_20: times.iter().filter(|&&t| t > 50_000).count(),
+            shown_each: shown_each.max(1),
+            card_busy: (!busy.is_empty()).then(|| busy.iter().map(|&b| f64::from(b)).sum::<f64>() / busy.len() as f64),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Summary;
+
+    #[test]
+    fn a_steady_run_has_its_rate_everywhere() {
+        let s = Summary::of(&[20_000; 300], &[], 1);
+        assert_eq!(s.frames, 300);
+        assert!((s.seconds - 6.0).abs() < 1e-9);
+        assert!((s.average - 50.0).abs() < 1e-9);
+        assert!((s.low_1 - 50.0).abs() < 1e-9 && (s.low_01 - 50.0).abs() < 1e-9);
+        assert_eq!(s.below_20, 0);
+        assert_eq!(s.card_busy, None);
+    }
+
+    #[test]
+    fn the_lows_are_the_slowest_frames_average() {
+        // 990 frames at 20 ms and 10 at 100 ms: the slowest 1 % are those 10.
+        let mut times = vec![20_000u32; 990];
+        times.extend([100_000; 10]);
+        let s = Summary::of(&times, &[90.0, 100.0], 2);
+        assert!((s.low_1 - 10.0).abs() < 1e-9);
+        assert!((s.low_01 - 10.0).abs() < 1e-9);
+        assert!((s.slowest - 10.0).abs() < 1e-9);
+        assert_eq!(s.below_20, 10);
+        assert!((s.average - 1000.0 / 20.8).abs() < 1e-9);
+        assert_eq!(s.shown_each, 2);
+        assert_eq!(s.card_busy, Some(95.0));
+    }
+
+    #[test]
+    fn nothing_measured_says_zero() {
+        let s = Summary::of(&[], &[], 0);
+        assert_eq!((s.frames, s.average, s.low_1, s.slowest, s.shown_each), (0, 0.0, 0.0, 0.0, 1));
+    }
+}

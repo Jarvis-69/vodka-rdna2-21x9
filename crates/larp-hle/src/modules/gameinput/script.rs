@@ -50,7 +50,7 @@ const BUTTONS: [(&str, u32); 14] = [
 const PRESS: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum When {
+pub(super) enum When {
     Seconds(Duration),
     Frame(u64),
 }
@@ -66,8 +66,8 @@ enum What {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Step {
-    when: When,
+pub(super) struct Step {
+    pub(super) when: When,
     what: What,
 }
 
@@ -91,7 +91,7 @@ impl fmt::Display for What {
     }
 }
 
-fn when(word: &str) -> Result<When, String> {
+pub(super) fn when(word: &str) -> Result<When, String> {
     if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
@@ -153,7 +153,7 @@ fn what(words: &[&str]) -> Result<What, String> {
 }
 
 /// The steps of a script, or the first bad line (from 1) and what is wrong.
-fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
+pub(super) fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
@@ -257,6 +257,20 @@ impl Source for Scripted {
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }
+}
+
+/// A script's steps played over `host` from `started` (the benchmark's,
+/// `super::bench`: its seconds count from its start).
+pub(super) fn play(host: Box<dyn Source>, steps: Vec<Step>, started: Instant) -> Box<dyn Source> {
+    Box::new(Scripted {
+        host,
+        started,
+        pending: steps,
+        buttons: 0,
+        releases: Vec::new(),
+        sticks: [None; 2],
+        triggers: [None; 2],
+    })
 }
 
 /// When the process was created; the script's seconds count from it.
