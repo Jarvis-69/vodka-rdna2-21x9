@@ -206,17 +206,8 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-/// The console decoder still applies its older DLSS-only offset. Recover
-/// the incoming bias (the title's two, words 11 and 12, as
-/// `sampler::title_bias` sums them) before applying this module's policy.
-fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    let mut desc = crate::sampler::console(words);
-    desc.MipLODBias = crate::sampler::title_bias(words);
-    desc
-}
-
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(console_desc(words))
+    adjust(crate::sampler::console(words))
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
@@ -262,7 +253,7 @@ mod tests {
         w[3] = 2; // linear mips
         w[10] = 1000.0f32.to_bits();
         words(&mut w);
-        console_desc(&w)
+        crate::sampler::console(&w)
     }
 
     #[test]

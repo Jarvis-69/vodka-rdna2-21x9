@@ -344,6 +344,30 @@ pub struct Capacities {
     pub backbuffer_budget: [(usize, u8, u32); 2],
 }
 
+/// The title's 16-bit range allocator. Two workers can both pass a slot's
+/// size check and overwrite a live node. A stale -1 link can then reach
+/// the merge at `+0x2626911`, which scales the index by 20 bytes (#344).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size: u32, slot) -> usize`. The size reads and
+    /// tail call at `+0xBC0750` must share the helpers' critical section.
+    pub slot_ensure: Function,
+    /// The allocator has its own recursive lock object. Its entry points
+    /// are shared with the stream pager.
+    pub lock_object: usize,
+    pub lock: Function,
+    pub unlock: Function,
+    /// After `cmp word [head_a], cx`, `jbe` rejects every unsigned index
+    /// at or above the first reserved head, including 0xFFFF.
+    pub is_free_node_head: Load,
+    /// Capacity (u32), watermark and heads (u16). The initializer at
+    /// `+0x5BA9270` reserves the last two nodes as the list heads.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -574,6 +598,10 @@ pub struct MipCounts {
     /// (n = class word +4 bits 24-26); then 0 when the slot's +10 word is
     /// nonzero and the class has n >= 2 (or n == 1 with more than one
     /// level entry): one job per texture. One caller, the same @0x144F9A4C8.
+    /// This leaf only reads the job at +0x90, +0x70 and +0x74 (u32), never
+    /// retaining it. The comparisons at RVAs 0xFCF7C, 0xFCF89 and 0xFCF96
+    /// read the limits set by 0x3BDD9B0. The adaptive hook depends on this
+    /// exact read set and lifetime. Recheck both for any new build.
     pub eligible: Function,
     /// `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi) -> u32`:
     /// lowers the lowest-priority owners' caps one band until the
@@ -1128,6 +1156,23 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
+/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
+/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// with the selected `IMMDevice*`. It runs `IMMDevice::Activate(IID_ISpatialAudioClient)`
+/// through `ActivateSpatialAudioStream` and returns 0 when any step fails,
+/// which leaves the title silent. When `*force_stereo` (`title+0x9AE_A534`,
+/// `u8`) is non-zero the initializer forces stereo format selection.
+/// Detoured by `larp_hle::spatial_fallback` to diagnose COM failures and fall
+/// back to a working spatial endpoint (ported from larpcity/larp v1.3.0, #3179).
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialAudioInit {
+    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
+    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
+    pub init: Function,
+    /// Offset in the image of the title's `u8` force-stereo flag.
+    pub force_stereo_rva: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1162,6 +1207,7 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1210,6 +1256,9 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub spatial_audio_init: Option<SpatialAudioInit>,
+    /// Send the mixer's zero-output branch through the stream manager's lock release.
+    pub audio_mix_unlock: Option<Load>,
     pub first_person: Option<FirstPerson>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
@@ -1616,6 +1665,28 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
     }),
+    range_allocator: Some(RangeAllocator {
+        // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        // Same signatures as the lock calls in larp_hle::native_actions.
+        lock: Function { rva: 0x4B40, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] },
+        unlock: Function { rva: 0x4D9_DAB0, entry: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10], rip_relative: &[] },
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
+    }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
             rva: 0x7E_93F0,
@@ -1921,6 +1992,24 @@ const HOOKS: &[Hooks] = &[Hooks {
         line_play: Function { rva: 0x1AA_9BB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+    }),
+    // Ported from larpcity/larp v1.3.0 (#3179), same build.
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
+    }),
+    // SlyWater (vodka #930), from larpcity/larp #211. After taking the lock
+    // at +0x4B40, the mixer tests [rdi+0x52C]. The original JE skips the
+    // unlock. The normal exit passes the same manager in RCX to +0x4D9DAB0.
+    audio_mix_unlock: Some(Load {
+        rva: 0x526_7747,
+        old: &[0x0F, 0x84, 0xAE, 0x05, 0, 0],
+        new: &[0x0F, 0x84, 0x32, 0x05, 0, 0],
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
@@ -2326,5 +2415,62 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn the_audio_mix_unlock_is_a_je_to_the_unlocking_exit() {
+        let p = retail().audio_mix_unlock.expect("1.0.2.1 audio_mix_unlock entry");
+        assert_eq!(p.rva, 0x526_7747);
+        let target = |bytes: &[u8]| {
+            assert_eq!(bytes.len(), 6);
+            assert_eq!(bytes[..2], [0x0F, 0x84], "je rel32");
+            let disp = i32::from_le_bytes(bytes[2..].try_into().unwrap());
+            (p.rva + 6).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!(target(p.old), 0x526_7CFB);
+        assert_eq!(target(p.new), 0x526_7C7F);
+        assert!(hooks(&"0".repeat(64)).and_then(|h| h.audio_mix_unlock).is_none());
+    }
+
+    fn retail() -> &'static Hooks {
+        hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap()
+    }
+
+    #[test]
+    fn range_allocator_rejects_indices_from_the_lower_head_through_ffff() {
+        let r = retail().range_allocator.unwrap();
+        let p = r.is_free_node_head;
+        assert_eq!(p.rva + 7, 0xAD_52E2);
+        assert_eq!(p.old[..3], [0x66, 0x39, 0x0D], "cmp word [rip+disp32], cx");
+        let disp = i32::from_le_bytes(p.old[3..7].try_into().unwrap()) as isize;
+        assert_eq!((p.rva + 7).wrapping_add_signed(disp), r.head_a);
+        assert_eq!(p.new[..7], p.old[..7]);
+        assert_eq!(p.old[7..], [0x74, 0x0A], "je short");
+        assert_eq!(p.new[7..], [0x76, 0x0A], "jbe short to the same rejection path");
+    }
+
+    #[test]
+    fn range_allocator_uses_the_slot_entry_and_its_own_recursive_lock() {
+        let r = retail().range_allocator.unwrap();
+        let f = r.slot_ensure;
+        assert_eq!(f.rva, 0xBC_0380);
+        assert_eq!(
+            f.entry,
+            [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7]
+        );
+        assert!(f.rip_relative.is_empty());
+        let pager = retail().stream_pager.unwrap();
+        assert_eq!(r.lock_object, 0x76B_8E70);
+        assert_ne!(r.lock_object, pager.lock);
+        assert_eq!((r.lock.rva, r.unlock.rva), (pager.lock_fn, pager.unlock_fn));
+    }
+
+    #[test]
+    fn range_allocator_globals_match_the_retail_initializer() {
+        let r = retail().range_allocator.unwrap();
+        assert_eq!(r.capacity, 0x908_F01C);
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.capacity + 0x14);
+        assert_eq!(r.head_b, r.capacity + 0x16);
     }
 }

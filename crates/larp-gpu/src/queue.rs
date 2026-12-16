@@ -65,6 +65,10 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// completely when no queue is waiting.
 static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+// A second queue could mask a missing first-wait registration in these tests.
+#[cfg(test)]
+pub(crate) static QUEUE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
 /// taking a submission off its front until the submission is sent, so a
@@ -320,17 +324,6 @@ fn submit_cut(this: This, lists: &[This]) {
     release_held(false, Releaser::Queue);
 }
 
-/// Puts the queue on [`WAITING`] if it is not there, and [`WAITING_LEN`]
-/// to the new length under the same lock: [`release_held`] does nothing
-/// while that is 0.
-fn mark_waiting(this: This) {
-    let mut waiting = lock(&WAITING);
-    if !waiting.contains(&(this as usize)) {
-        waiting.push(this as usize);
-        WAITING_LEN.store(waiting.len(), Ordering::Release);
-    }
-}
-
 /// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
 /// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to VODKA's
 /// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror).
@@ -394,6 +387,16 @@ impl Ahead {
             mark_waiting(this);
         }
         release_held(false, Releaser::Queue);
+    }
+}
+
+/// Keep the fast path in `release_held` in sync with every source of waits,
+/// including a queue waiting on its first fence (vodka-rdna 66a9a94).
+fn mark_waiting(this: This) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
     }
 }
 
@@ -1139,6 +1142,7 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_draws = crate::draw::drawn();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
@@ -1146,7 +1150,7 @@ extern "system" fn present(
             static DISPATCHED: AtomicU64 = AtomicU64::new(0);
             let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
             (
-                since(&DRAWN, crate::draw::drawn()),
+                since(&DRAWN, total_draws),
                 since(&DISPATCHED, crate::draw::dispatched()),
             )
         };
@@ -1163,7 +1167,8 @@ extern "system" fn present(
             tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
         }
     }
-    crate::capture::frame_drew(frame, crate::draw::drawn());
+    let world = crate::draw::presented(total_draws);
+    crate::capture::frame_drew(frame, world);
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
@@ -1207,7 +1212,7 @@ extern "system" fn present(
             let shown = host.present(&texture, &over, frame);
             crate::reflex::present_end(reflex);
             #[cfg(feature = "diagnostics")]
-            blinks(frame, resource, shown);
+            blinks(frame, resource, shown, total_draws);
             #[cfg(not(feature = "diagnostics"))]
             let _ = shown;
         }
@@ -1225,10 +1230,9 @@ extern "system" fn present(
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
 #[cfg(feature = "diagnostics")]
-fn blinks(frame: u64, resource: This, shown: Option<bool>) {
+fn blinks(frame: u64, resource: This, shown: Option<bool>, drawn: u64) {
     static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let drawn = crate::draw::drawn();
     let black = shown.unwrap_or(false);
     let draws = crate::draw::take_frame();
     if black && !last.0 {
@@ -1321,6 +1325,7 @@ mod tests {
     /// drops it; so does releasing the queue that still holds them.
     #[test]
     fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
+        let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let make_fence = |initial: u64| -> This {
             let mut out: This = std::ptr::null();
             assert_eq!(
@@ -1358,10 +1363,7 @@ mod tests {
         assert_eq!(crate::fence::value(gate), 0);
 
         crate::fence::set(gate, 1);
-        {
-            let _one = releasing(Releaser::Fence);
-            drain_held(false);
-        }
+        release_held(false, Releaser::Fence);
         assert_eq!(crate::fence::value(signalled), 3);
         assert_eq!(refs(signalled), 1, "a drained signal drops its reference");
         assert!(lock(&queue(q).held).is_empty());

@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -24,6 +24,11 @@ fn opt_fence_wait_enabled() -> bool {
 /// Installs the native WaitOnAddress fence wait on the supported retail build
 /// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
 pub fn fence_wait(blake3_hex: &str, base: usize) {
+    // The title's recursive locks also wait when GPU fence detours are off.
+    watchdog_lock::install(blake3_hex, base);
+    // Cache the switch before title threads run, even with the detour off.
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::fence::waits::enabled();
     if !opt_fence_wait_enabled() {
         return;
     }
@@ -46,6 +51,179 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+/// #1889: the worker at +0x27efac enters the title's recursive lock. Its
+/// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
+/// a semaphore slot. A failed compare normally updates the caller's snapshot
+/// and the loop makes progress. An unchanged, unavailable slot can burn a
+/// whole processor until the watchdog fires. Back off only in that case.
+/// This cannot repair a stale object or replace a missing unlock.
+mod watchdog_lock {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const CALL: usize = 0xA7_C3EE;
+    const WAIT: usize = 0x6180;
+    const ORIGINAL: [u8; 5] = [0xE8, 0x8D, 0x9D, 0x58, 0xFF];
+    type Wait = unsafe extern "system" fn(usize, u32, *mut u64) -> u8;
+    static WAIT_FN: OnceLock<Wait> = OnceLock::new();
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|s| s.trim() == "lock-retry") {
+            return;
+        }
+        if !BUILD.eq_ignore_ascii_case(hash) {
+            tracing::warn!("hook: lock retry unavailable for this build");
+            return;
+        }
+        // SAFETY: this exact image is mapped before title execution. The
+        // caller passes the semaphore, a count of one and a stack snapshot.
+        let original = unsafe { std::mem::transmute::<usize, Wait>(base + WAIT) };
+        if WAIT_FN.set(original).is_err() {
+            return;
+        }
+        // SAFETY: the loader verifies the direct call and its destination.
+        // No other call to the semaphore helper is redirected.
+        match unsafe { larp_loader::call_site(base + CALL, &ORIGINAL, wait as *const () as usize) } {
+            Ok(()) => tracing::info!("hook: recursive lock retry backoff enabled"),
+            Err(error) => tracing::warn!(%error, "hook: lock retry not installed"),
+        }
+    }
+
+    const LIMIT: u32 = 1024;
+
+    #[derive(Clone, Copy, Default)]
+    struct Retries {
+        semaphore: usize,
+        snapshot: u64,
+        repeats: u32,
+    }
+
+    impl Retries {
+        fn pause(&mut self, semaphore: usize, before: u64, after: u64, result: u8) -> bool {
+            // The low seven bits are the slot, 127 requests a new one.
+            if result != 0 || before != after || after & 127 == 127 {
+                self.repeats = 0;
+                return false;
+            }
+            if self.semaphore != semaphore || self.snapshot != after {
+                *self = Self { semaphore, snapshot: after, repeats: 0 };
+            }
+            self.repeats += 1;
+            if self.repeats < LIMIT {
+                return false;
+            }
+            self.repeats = 0;
+            true
+        }
+    }
+
+    unsafe extern "system" fn wait(semaphore: usize, count: u32, snapshot: *mut u64) -> u8 {
+        thread_local! { static RETRIES: Cell<Retries> = Cell::default(); }
+        let original = WAIT_FN.get().expect("published before the call site");
+        // SAFETY: the snapshot belongs to this caller's stack. Only the
+        // original function reads or modifies the shared semaphore.
+        let (before, result, after) = unsafe {
+            let before = snapshot.read();
+            let result = original(semaphore, count, snapshot);
+            (before, result, snapshot.read())
+        };
+        let mut retries = RETRIES.get();
+        let pause = retries.pause(semaphore, before, after, result);
+        RETRIES.set(retries);
+        if pause {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    slot = after & 127,
+                    balance = (after as i64) >> 32,
+                    "watchdog: recursive lock retried {LIMIT} times with unchanged semaphore"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        result
+    }
+
+    #[test]
+    fn wrapper_forwards_the_count_result_and_changed_snapshot() {
+        let rel = i32::from_le_bytes(ORIGINAL[1..].try_into().unwrap());
+        assert_eq!((CALL + 5).wrapping_add_signed(rel as isize), WAIT);
+        unsafe extern "system" fn mock(semaphore: usize, count: u32, word: *mut u64) -> u8 {
+            // SAFETY: the test gives us a writable stack word.
+            unsafe { word.write(semaphore as u64) };
+            count as u8
+        }
+        assert!(WAIT_FN.set(mock).is_ok());
+        let mut word = 7;
+        // SAFETY: the mock accepts these arguments and lives through the test.
+        assert_eq!(unsafe { wait(42, 1, &mut word) }, 1);
+        assert_eq!(word, 42);
+    }
+
+    #[test]
+    fn retries_only_back_off_on_the_same_failed_wait_without_progress() {
+        let mut retries = Retries::default();
+        for _ in 1..LIMIT {
+            assert!(!retries.pause(10, 3, 3, 0));
+        }
+        assert!(retries.pause(10, 3, 3, 0));
+        for (addr, before, after, result) in [
+            (20, 3, 3, 0), (10, 4, 4, 0), (10, 3, 5, 0), (10, 3, 3, 1), (10, 127, 127, 0),
+        ] {
+            retries = Retries::default();
+            for _ in 1..LIMIT {
+                assert!(!retries.pause(10, 3, 3, 0));
+            }
+            assert!(!retries.pause(addr, before, after, result));
+            assert!(!retries.pause(10, 3, 3, 0));
+        }
+    }
+}
+
+/// Detours the title's spatial audio endpoint initializer
+/// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs. Ported from larpcity/larp v1.3.0 (#3179).
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::info!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
+}
+
+/// Release the stream manager's lock even when the mixer has no output.
+/// This leaves endpoint selection and the nonzero-output path unchanged.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` before the title runs.
+pub unsafe fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock) else {
+        tracing::debug!("hook: none for this build (audio mix unlock)");
+        return;
+    };
+    // SAFETY: the caller supplies the idle image for this table. The loader
+    // checks the original branch bytes before changing its displacement.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: audio mix unlocks when it has no output (title+{:#x})", p.rva),
+        Err(e) => tracing::warn!("hook: audio mix unlock at title+{:#x} not patched: {e}", p.rva),
     }
 }
 
@@ -111,6 +289,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // One sample across wakes and retries, excluding spins and the original call.
+    #[cfg(feature = "diagnostics")]
+    let finish_wait = larp_gpu::fence::waits::start_title();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -118,9 +299,13 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             return fallback();
         }
         if fence_reached(observed, expected) {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
@@ -233,7 +418,20 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         return;
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
-    backbuffer_budget(c, base);
+    install_wc_demand(c, base);
+    let target = crate::mods::ultrawide_target();
+    // Native and oversized ini runs can write these same capacity sites.
+    // Settle those before touching any site. A rejected patch falls back
+    // to the ordinary title path, a successful one owns all three pools.
+    if target.is_some_and(|t| !t.hosted) && larp_ultrawide::settle() {
+        tracing::info!("hook: VI-Ultrawide owns the render pools and back-buffer budget");
+        return;
+    }
+    let enlarged = enlarge_render_pools(c, base);
+    backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
+}
+
+fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -265,6 +463,11 @@ pub fn capacities(blake3_hex: &str, base: usize) {
             }
         }
     }
+}
+
+/// Only a complete set of checked patches qualifies for Series S DLAA.
+/// Back buffers still need their own budget if any of these steps fail.
+fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
@@ -290,7 +493,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return false;
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -322,7 +525,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 let _ = unsafe { larp_loader::patch(base + rva, &new, &old) };
             }
         }
-        return;
+        return false;
     }
     let pages = c
         .alias_pages
@@ -350,6 +553,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    heap == c.wc_heap.len() && pages == c.alias_pages.len()
 }
 
 /// The budget of the block the title's back buffers are carved from, sized
@@ -364,64 +568,71 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 /// off (issue: Series S with the 4K output a Series X run saved asserted
 /// at title+0x247AF2D).
 ///
-/// The use here: two back buffers of the output's size and two of the UI
-/// plane's, which `larp_hle::settings` `ui_layout` turns on at 4K for every
-/// other output (also at 4K with LARP_4K_UI_PLANE=1). Each uses this layer's own
-/// footprint of an RGBA8 target (`larp_gpu` `resource.rs` `footprint`:
-/// 64 KiB tiles of 128x128). 3840x2160 0x4000000, 1920x1080 0x5200000,
-/// 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720 0x4800000. Patched now where the run's size is known (the environment)
-/// and one the title lists ([`budget_now`]), else at the title's first
-/// settings apply, which settles it and comes before the device is made.
-// shortcut: two buffers a set (the title makes three with triple buffering
-// on) of four bytes a pixel, at the size asked for (the title takes the
-// nearest of its listed modes).
-fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
+/// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
+/// uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
+/// the UI can have its own scale, and the leftover check is disabled.
+fn backbuffer_budget(
+    c: &larp_game::hooks::Capacities,
+    base: usize,
+    enlarged: bool,
+    target: Option<crate::mods::UltrawideTarget>,
+) {
     let sites = c.backbuffer_budget;
-    if let Some((w, h)) = budget_now(larp_hle::settings::output_size()) {
-        patch_backbuffer_budget(&sites, base, w, h);
+    let early = budget_now(larp_hle::settings::output_size(), target.is_some())
+        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+    // The first settings apply settles any pending resolution. Patch each
+    // site once and only certify the actual output for Series S DLAA.
+    larp_hle::settings::on_output(move |w, h| {
+        let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
+        let ready = match early {
+            Some((size, patched)) => patched && size == (w, h),
+            None => patch_backbuffer_budget(&sites, base, w, h, ui),
+        };
+        if enlarged && ready {
+            larp_hle::dlss::render_pools_ready(w, h);
+        }
+    });
+}
+
+/// Even a listed mode can be superseded by the Ultrawide toggle.
+fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| !pending && larp_game::settings::title_lists(w, h))
+}
+
+fn backbuffer_target(
+    title: (u32, u32),
+    pending: Option<crate::mods::UltrawideTarget>,
+    settle: impl FnOnce() -> bool,
+) -> ((u32, u32), Option<(u32, u32)>) {
+    match pending {
+        Some(target) if settle() => (target.output, Some(target.ui)),
+        _ => (title, None),
     }
-    larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
 }
 
-/// The output size to budget for before the title runs: the environment's,
-/// when the title lists it. A size it does not list (16:10) is the run's
-/// only if `larp-ultrawide`'s any-resolution patches went in, which the
-/// first settings apply settles (`larp_hle::settings` `ui_layout`: the
-/// listed size inside it otherwise), so its budget waits for that.
-fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
-}
-
-/// The budget for a `w` x `h` output (`None` before the size is known).
-fn backbuffer_budget_for(w: u32, h: u32, separate_4k_ui: bool) -> Option<u32> {
+fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    // Stock 4K has only the output pair. With a separate interface,
-    // it is 3840x2160, or, for a size the title does not list (16:10), up
-    // to larp-ultrawide's UI size (its Series S target); a block larger than
-    // the use is fine there, as its patches skip the leftover check
-    // (title+0x247AF2B).
-    // With the Ultrawide toggle its hud_scale lays the UI out larger (0.8:
-    // 4800x2700 at 2560x1440), and the Series S target with it: the larger.
-    let ui_plane = if (w, h) == (3840, 2160) && !separate_4k_ui {
+    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) {
         0
     } else {
-        let (ui_w, ui_h) = larp_game::settings::ui_plane(w, h);
-        let ui = 2 * surface(ui_w, ui_h);
-        crate::mods::ultrawide_ui_plane(w, h).map_or(ui, |(uw, uh)| ui.max(2 * surface(uw, uh)))
+        let (ui_w, ui_h) = ui.unwrap_or_else(|| larp_game::settings::ui_plane(w, h));
+        2 * surface(ui_w, ui_h)
     };
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
-fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(size) = backbuffer_budget_for(w, h, larp_gpu::dlssfg::separate_4k_ui()) else { return };
-    if DONE.swap(true, Ordering::AcqRel) {
-        return;
-    }
+fn patch_backbuffer_budget(
+    sites: &[(usize, u8, u32); 2],
+    base: usize,
+    w: u32,
+    h: u32,
+    ui: Option<(u32, u32)>,
+) -> bool {
+    let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
         let code = |n: u32| {
@@ -437,7 +648,146 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+    tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
+    patched == sites.len()
+}
+
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type RangeLockFn = unsafe extern "system" fn(usize);
+
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static RANGE_ALLOCATOR: std::sync::OnceLock<RangeAllocatorHook> = std::sync::OnceLock::new();
+
+struct RangeAllocatorHook {
+    object: usize,
+    lock: RangeLockFn,
+    unlock: RangeLockFn,
+    capacity: usize,
+    watermark: usize,
+    head_a: usize,
+    head_b: usize,
+    logged: AtomicBool,
+}
+
+impl RangeAllocatorHook {
+    /// The four free/alloc helpers take this same owner-counted lock. Holding
+    /// it across the original call also covers the initial size reads and the
+    /// tail call that consumes the slot. As in the helpers, the title must
+    /// return normally for the matching unlock to run.
+    unsafe fn ensure(&self, original: SlotEnsureFn, this: usize, size: u32, slot: usize) -> usize {
+        // SAFETY: the caller supplies the original arguments and the mapped
+        // allocator's functions, lock object and aligned globals. Snapshot
+        // under the lock, but leave all logging until after the unlock.
+        let (out, geometry) = unsafe {
+            (self.lock)(self.object);
+            let geometry = if self.logged.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.logged.store(true, Ordering::Relaxed);
+                Some((
+                    (self.capacity as *const u32).read_volatile(),
+                    (self.watermark as *const u16).read_volatile(),
+                    (self.head_a as *const u16).read_volatile(),
+                    (self.head_b as *const u16).read_volatile(),
+                ))
+            };
+            let out = original(this, size, slot);
+            (self.unlock)(self.object);
+            (out, geometry)
+        };
+        if let Some((capacity, watermark, head_a, head_b)) = geometry {
+            if u32::from(head_a) + 2 == capacity && u32::from(head_b) + 1 == capacity {
+                tracing::info!(capacity, watermark, head_a, head_b, "hook: range allocator geometry");
+            } else {
+                tracing::warn!(capacity, watermark, head_a, head_b, "hook: unexpected range allocator list heads");
+            }
+        }
+        out
+    }
+}
+
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    let hook = RANGE_ALLOCATOR.get().expect("set before placing the slot detour");
+    // SAFETY: the loader publishes the displaced entry before enabling the
+    // detour. The caller is the title's slot ensure caller on this build.
+    unsafe {
+        let original = std::mem::transmute::<usize, SlotEnsureFn>(
+            SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire),
+        );
+        hook.ensure(original, this, size, slot)
+    }
+}
+
+/// Serialize slot changes and reject the -1 link in the free-node test (#344).
+/// Ported from larpcity/larp#709 by deebsy, based on lobomfz/VIctory-xmem#466
+/// by vMohammad24 (GPL-3.0-or-later). VODKA ports by Kal0s-design and rinsrevenge.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` for the lifetime
+/// of the title. Install before any thread can execute the patched code.
+pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        tracing::debug!("hook: range allocator unavailable for this build");
+        return;
+    };
+    let f = r.slot_ensure;
+    let p = r.is_free_node_head;
+    // Check both sites and the native lock functions before enabling either
+    // change. The loader also compares the displaced bytes at each write.
+    for (rva, expected) in [
+        (f.rva, f.entry),
+        (p.rva, p.old),
+        (r.lock.rva, r.lock.entry),
+        (r.unlock.rva, r.unlock.entry),
+    ] {
+        // SAFETY: mapped code for this exact hash, before the title runs.
+        let actual =
+            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if actual != expected {
+            tracing::warn!("hook: range allocator code mismatch at title+{rva:#x}, skipping both hooks");
+            return;
+        }
+    }
+    // SAFETY: verified entry points for the title's recursive lock operations.
+    let (lock, unlock) = unsafe {
+        (
+            std::mem::transmute::<usize, RangeLockFn>(base + r.lock.rva),
+            std::mem::transmute::<usize, RangeLockFn>(base + r.unlock.rva),
+        )
+    };
+    let hook = RangeAllocatorHook {
+        object: base + r.lock_object,
+        lock,
+        unlock,
+        capacity: base + r.capacity,
+        watermark: base + r.watermark,
+        head_a: base + r.head_a,
+        head_b: base + r.head_b,
+        logged: AtomicBool::new(false),
+    };
+    if RANGE_ALLOCATOR.set(hook).is_err() {
+        tracing::warn!("hook: range allocator already initialized");
+        return;
+    }
+    // SAFETY: whole instructions with no relative operands or branch targets.
+    // No title thread runs until after the detour and patch are installed.
+    if let Err(error) = unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        tracing::warn!(%error, "hook: range allocator slot detour failed, skipping both hooks");
+        return;
+    }
+    // SAFETY: same mapped image, same-length compare and conditional branch.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: range allocator slot lock and free-node guard installed"),
+        Err(error) => tracing::warn!(%error, "hook: range allocator slot lock installed, free-node guard failed"),
+    }
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -915,35 +1265,50 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
-/// In place of the title's call of a render phase: the same call, with the
-/// phase named to the layer for as long as it records
-/// (`larp_hle::cardzones::title_records`), and a zone on this thread.
+/// Both serial and parallel recording go through here. Raise priority only
+/// for the call itself when requested, leaving deferred replay workers alone.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
+    if !larp_tracy::ON {
+        return record();
+    }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
+    let result = record();
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// Install the phase hook for profiling or opt-in recording priority.
+/// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let priority = larp_hle::modules::placement::recording_priority_enabled();
+    if !larp_tracy::ON && !priority {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
+        tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
+    if larp_tracy::ON {
+        name_phases(phases);
+    }
+    let f = phases.invoke;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
+        Ok(()) => tracing::info!(priority, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Err(e) => tracing::warn!(priority, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// Group profiler zones by the title's render phase.
+fn name_phases(phases: larp_game::hooks::RenderPhases) {
     PHASE_ID.store(phases.id, Ordering::Relaxed);
     let _ = PHASE_NAMES.set(
         (0..256u32)
@@ -957,13 +1322,6 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
             })
             .collect(),
     );
-    let f = phases.invoke;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
-    }
 }
 
 /// `frame_render_phases_create` as it was.
@@ -976,9 +1334,11 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
-    let result = original();
-    larp_hle::modules::d3d12x::wait_until_all_made();
-    result
+    larp_gpu::pipeline::with_render_phase_preloads(|| {
+        let result = original();
+        larp_hle::modules::d3d12x::wait_until_all_made();
+        result
+    })
 }
 
 /// Detours the routine that builds the title's render phases in the image
@@ -994,7 +1354,11 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            // Only a successfully installed loading barrier can replace the menu input hold.
+            larp_gpu::pipeline::render_phase_wait_installed();
+            tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1008,8 +1372,14 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::entered();
     larp_hle::reflex::tick_begin();
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::calling();
     let result = original(state);
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
     result
 }
@@ -1055,6 +1425,10 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                #[cfg(feature = "diagnostics")]
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_gpu::ticks::configure();
+                }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
@@ -1667,18 +2041,19 @@ extern "system" fn reset_sizes() {
 /// Series S the function gives the output size, which no state of the
 /// title's own renders at (its own upscaler renders at 0.6667 of the output
 /// on both consoles, its Series S branch here too).
-/// The render size on the path DLSS or FSR answers is the part of the output size
-/// the settings ask for, on the title's grid (`larp_gpu::dlss`
-/// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
-/// Native (1.0, DLAA) fits the write-combined heap as `capacities` grows it,
-/// on Series X only: the title asserts at it on a Series S, so `dlss` answers
-/// it there as Quality.
+/// Host sizes follow `larp_gpu::dlss::render_size`. Leave both results and
+/// the return value alone when the title handles upscaling.
+/// Series S DLAA is gated on the confirmed render pools and output above.
+/// A break at +0x2219650 can also happen at lower scales (issue #485).
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
+    let result = original(fsr, width, height, out_width, out_height);
+    if !larp_hle::dlss::answers() {
+        return result;
+    }
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {
@@ -1686,6 +2061,27 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
+}
+
+#[test]
+fn taau_keeps_the_original_render_size_and_return_value() {
+    extern "system" fn original(_: usize, width: *mut i32, height: *mut i32, _: i32, _: i32) -> i32 {
+        // SAFETY: the test passes two live, distinct integers.
+        unsafe {
+            width.write(1280);
+            height.write(720);
+        }
+        42
+    }
+    let previous = FSR_RENDER_SIZE.swap(original as *const () as usize, Ordering::AcqRel);
+    larp_hle::dlss::ask_upscaler(Some(larp_hle::dlss::OWN));
+    larp_hle::dlss::ask_scale(Some(0.5));
+    let (mut w, mut h) = (0, 0);
+    let result = fsr_render_size(0, &mut w, &mut h, 1920, 1080);
+    FSR_RENDER_SIZE.store(previous, Ordering::Release);
+    larp_hle::dlss::ask_scale(None);
+    larp_hle::dlss::ask_upscaler(None);
+    assert_eq!((result, w, h), (42, 1280, 720));
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
@@ -2231,7 +2627,11 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle, hash-identified image as the selector above.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
@@ -2260,16 +2660,14 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Mip streaming's decisions as they were, for the diagnostics counts
-/// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
+/// Mip streaming's decisions as they were. Eligibility is shared with the
+/// adaptive limits hook. Diagnostics also follow add entry, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
 /// count is taken by its replacement, `crate::mips`).
-#[cfg(feature = "diagnostics")]
 static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// # Safety
 /// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
-#[cfg(feature = "diagnostics")]
 unsafe fn mip_original<F: Copy>(i: usize) -> F {
     let at = MIP_COUNTS[i].load(Ordering::Acquire);
     // SAFETY: by the contract, a function pointer of type `F`.
@@ -2283,7 +2681,7 @@ unsafe fn mip_original<F: Copy>(i: usize) -> F {
 extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
     use larp_hle::texevents::mips;
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
     let queued = mips::queued(texinfo as usize);
     let outcome = original(job, texinfo, target, prio);
     mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
@@ -2293,20 +2691,62 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
 /// In place of `tex_mip_request_eligible_q(class, slot, job, target,
 /// force)`: the fifth argument is on the stack and is passed on there;
 /// the result is al.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+extern "system" fn mip_eligible(class: u32, slot: u16, job: *const u32, target: u8, force: u8) -> u8 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
+    let original: extern "system" fn(u32, u16, *const u32, u8, u8) -> u8 = unsafe { mip_original(0) };
+    let local;
+    let job = if force == 0 && let Some(scale) = larp_gpu::frame::mip_limits::scale() {
+        // SAFETY: 0x20CF700 takes one job off the free list and zeros
+        // these counters. Its owner fills it synchronously (0x1B2C36..
+        // 0x1B2C7B) before submission at 0x1B2C83. The only eligibility
+        // call (0x4F9A4C8) precedes the add-entry call (0x4F9A598) that
+        // updates the counters. The verified leaf reads just these
+        // three words and never stores the pointer (MipCounts::eligible).
+        // Only this invocation's stack copy changes. The original code
+        // still reads its own limits, and add-entry gets the real job.
+        local = unsafe { eligibility_job(job, |n| scale.count(n)) };
+        local.as_ptr()
+    } else {
+        job
+    };
     let result = original(class, slot, job, target, force);
-    larp_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
+    #[cfg(feature = "diagnostics")]
+    larp_hle::texevents::mips::eligible(class, slot, job as usize, target, force != 0, result != 0);
     result
+}
+
+/// # Safety
+/// The three counters of the job being filled are initialized and readable
+/// by the calling thread. No other job bytes need to be initialized.
+unsafe fn eligibility_job(job: *const u32, count: impl Fn(u32) -> u32) -> [u32; 0x94 / 4] {
+    const ENTRIES: usize = 0x70 / 4;
+    const PAGES: usize = 0x74 / 4;
+    const FRESH: usize = 0x90 / 4;
+    let mut local = [0; 0x94 / 4];
+    // SAFETY: only the fields named in the contract, never job padding.
+    unsafe {
+        local[FRESH] = count(job.add(FRESH).read_unaligned());
+        local[ENTRIES] = count(job.add(ENTRIES).read_unaligned());
+        local[PAGES] = job.add(PAGES).read_unaligned();
+    }
+    local
+}
+
+#[test]
+fn eligibility_job_only_transforms_the_two_request_counts() {
+    let mut job = [0xdead_beef; 0x94 / 4];
+    job[0x70 / 4] = 1536;
+    job[0x74 / 4] = 1025;
+    job[0x90 / 4] = 381;
+    let before = job;
+    // SAFETY: the fixture owns all three counters for the duration of the call.
+    let local = unsafe { eligibility_job(job.as_ptr(), |n| n / 3) };
+    assert_eq!(job, before);
+    let mut expected = [0; 0x94 / 4];
+    expected[0x70 / 4] = 512;
+    expected[0x74 / 4] = 1025;
+    expected[0x90 / 4] = 127;
+    assert_eq!(local, expected);
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
@@ -2374,16 +2814,18 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     original(owner, band)
 }
 
-/// Diagnostics builds: detours mip streaming's decisions and the stream
-/// records' life in the image at `base`, if it is a build we have them
-/// for, for the counts that follow each mip slot and the stream memory's
-/// state (`larp_gpu::texevents::mips`). Call before the title runs.
-#[cfg(feature = "diagnostics")]
+/// Install one eligibility detour for adaptive limits and/or diagnostics.
+/// Only diagnostics follow the other decisions. Call before the title runs.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
+    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
+    if !adaptive && !cfg!(feature = "diagnostics") {
+        return;
+    }
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
-        tracing::debug!("hook: none for this build (mip counts): mip slots are not followed");
+        tracing::warn!("hook: no mip eligibility hook for this build, keeping native limits");
         return;
     };
+    #[cfg(feature = "diagnostics")]
     larp_hle::texevents::mips::hooked(larp_hle::texevents::mips::Globals {
         slots: base + m.slots,
         classes: base + m.classes,
@@ -2399,9 +2841,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         mip_bias: base + m.mip_bias,
         motion: base + m.motion,
     });
-    let detours: [(&str, &larp_game::hooks::Function, usize); 7] = [
+    let eligible = ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize);
+    #[cfg(not(feature = "diagnostics"))]
+    let detours = [eligible];
+    #[cfg(feature = "diagnostics")]
+    let detours = [
+        eligible,
         ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
-        ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
         ("tex_stream_budget_lower_caps", &m.lower_caps, mip_lower_caps as *const () as usize),
         ("tex_stream_records_expire_q", &m.expire, mip_expire as *const () as usize),
         ("tex_stream_handle_release", &m.release, mip_release as *const () as usize),
@@ -2412,6 +2858,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
+            Ok(()) if i == 0 && adaptive => {
+                larp_gpu::frame::mip_limits::enable();
+                tracing::info!("hook: adaptive mip limits enabled at title+{:#x}", f.rva);
+            }
+            Err(e) if i == 0 && adaptive => {
+                tracing::warn!("hook: adaptive mip limits unavailable, keeping native limits: {e}");
+            }
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }
@@ -2740,46 +3193,117 @@ pub fn population(blake3_hex: &str, base: usize) {
 }
 
 #[cfg(test)]
+mod range_allocator_tests {
+    use super::*;
+
+    #[test]
+    fn slot_lock_spans_the_original_call_and_preserves_its_arguments_and_result() {
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Lock(usize),
+            Ensure(usize, u32, usize),
+            Unlock(usize),
+        }
+        static EVENTS: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+        extern "system" fn lock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Lock(object));
+        }
+        extern "system" fn original(this: usize, size: u32, slot: usize) -> usize {
+            EVENTS.lock().unwrap().push(Event::Ensure(this, size, slot));
+            usize::MAX - 1
+        }
+        extern "system" fn unlock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Unlock(object));
+        }
+
+        let capacity = 5603_u32;
+        let (watermark, head_a, head_b) = (2800_u16, 5601_u16, 5602_u16);
+        let hook = RangeAllocatorHook {
+            object: 0x42,
+            lock,
+            unlock,
+            capacity: std::ptr::addr_of!(capacity) as usize,
+            watermark: std::ptr::addr_of!(watermark) as usize,
+            head_a: std::ptr::addr_of!(head_a) as usize,
+            head_b: std::ptr::addr_of!(head_b) as usize,
+            logged: AtomicBool::new(false),
+        };
+        for size in [u32::MAX, 0] {
+            // SAFETY: the mock functions accept these arguments, and the four
+            // globals above remain live and aligned throughout both calls.
+            let result = unsafe { hook.ensure(original, 11, size, 22) };
+            assert_eq!(result, usize::MAX - 1);
+            assert!(hook.logged.load(Ordering::Relaxed));
+            let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+            assert_eq!(events, [Event::Lock(0x42), Event::Ensure(11, size, 22), Event::Unlock(0x42)]);
+        }
+    }
+}
+
+#[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use crate::mods::UltrawideTarget;
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
         // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080))), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160))), Some((3840, 2160)));
+        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
+        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
         // 16:10: waits for the first settings apply, which takes 2560x1440
         // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600))), None);
-        assert_eq!(budget_now(Some((3840, 2400))), None);
-        assert_eq!(budget_now(None), None);
+        assert_eq!(budget_now(Some((2560, 1600)), false), None);
+        assert_eq!(budget_now(Some((3840, 2400)), false), None);
+        assert_eq!(budget_now(None, false), None);
+        assert_eq!(budget_now(Some((1920, 1080)), true), None);
+        assert_eq!(budget_now(Some((3840, 2160)), true), None);
     }
 
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {
         // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
-        assert_eq!(backbuffer_budget_for(3840, 2160, false), Some(0x0400_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1080, false), Some(0x0520_0000));
-        assert_eq!(backbuffer_budget_for(2560, 1440, false), Some(0x05E0_0000));
-        assert_eq!(backbuffer_budget_for(1664, 936, false), Some(0x04E0_0000));
-        assert_eq!(backbuffer_budget_for(1280, 720, false), Some(0x0480_0000));
-        assert_eq!(backbuffer_budget_for(0, 0, false), None);
-    }
-
-    #[test]
-    fn optional_4k_ui_adds_one_pair_only_at_4k() {
-        assert_eq!(backbuffer_budget_for(3840, 2160, true), Some(0x0800_0000));
-        for (w, h) in [(0, 0), (2560, 1440), (1920, 1080), (3840, 2400)] {
-            assert_eq!(backbuffer_budget_for(w, h, true), backbuffer_budget_for(w, h, false));
-        }
+        assert_eq!(backbuffer_budget_for(3840, 2160, None), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None), None);
     }
 
     #[test]
     fn budgets_at_16_10_hold_the_larger_ui_plane() {
-        // The output's two buffers and the UI plane's two at 3840x2400 (30x19 tiles of 64 KiB).
-        assert_eq!(backbuffer_budget_for(2560, 1600, false), Some(0x0680_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1200, false), Some(0x05A0_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2400, false), Some(0x0900_0000));
+        // The output's two buffers and the UI plane's two at 3840x2400, or
+        // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
+        assert_eq!(backbuffer_budget_for(2560, 1600, None), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200, None), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, None), Some(0x0920_0000));
+    }
+
+    #[test]
+    fn only_applied_patches_override_the_title_and_its_dlaa_size() {
+        let title = (2560, 1440);
+        let pending = Some(UltrawideTarget { output: (3440, 1440), ui: (6450, 2700), hosted: true });
+        assert_eq!(backbuffer_target(title, pending, || true), ((3440, 1440), Some((6450, 2700))));
+        assert_eq!(backbuffer_target(title, pending, || false), (title, None));
+        assert_eq!(backbuffer_target(title, None, || panic!("no patcher")), (title, None));
+    }
+
+    #[test]
+    fn budgets_include_the_actual_ultrawide_ui_and_tile_padding() {
+        for (w, h, expected) in [
+            (5120, 2160, 0x0B20_0000), // 5171x2182 UI after the pause map adjustment
+            (5160, 2160, 0x0B40_0000),
+            (3440, 1440, 0x0800_0000),
+            (5120, 1440, 0x0BC0_0000),
+            (2560, 1080, 0x06C0_0000),
+            (2560, 1600, 0x0680_0000),
+        ] {
+            let ui = larp_ultrawide::ui_size((w, h));
+            assert_eq!(ui, larp_game::settings::ui_plane(w, h));
+            assert_eq!(backbuffer_budget_for(w, h, Some(ui)), Some(expected), "{w}x{h}");
+        }
+        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700))), Some(0x0B60_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160))), Some(0x0800_0000));
     }
 
     #[test]

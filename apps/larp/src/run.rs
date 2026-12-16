@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "gi_ultra.rs"]
+mod gi_ultra;
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -22,13 +25,25 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let mut prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
+    // Patch only the loader's private copy. The original hash selects the
+    // supported image, and both ends of the table must be file-backed.
+    if hash.as_str() == gi_ultra::BUILD {
+        let start = prepared.info.rva_to_file_offset(gi_ultra::TABLE);
+        let end = prepared.info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
+        let table = start.zip(end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
+        if table.is_some_and(gi_ultra::repair) {
+            tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
+        } else {
+            tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
+        }
+    }
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
@@ -122,6 +137,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Host device creation (including upscaler setup) can map driver caches
+    // before the title has a chance to reserve its 32-bit graphics heap.
+    larp_hle::modules::xmem::reserve_low4g_cushion();
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;
@@ -169,12 +187,11 @@ pub fn run(
             Some("playstation" | "ps" | "dualsense") => SelectedPrompts::Fixed(Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => SelectedPrompts::Fixed(Style::KeyCaps),
             Some("auto") => SelectedPrompts::Auto,
-            _ => match (mnk::enabled(), mnk::prompt_mode()) {
-                (true, PromptMode::Auto) => SelectedPrompts::Auto,
-                (true, PromptMode::Keys) => SelectedPrompts::Fixed(Style::KeyCaps),
-                (true, PromptMode::PlayStation) => SelectedPrompts::Fixed(Style::PlayStation),
-                (true, PromptMode::Xbox) => SelectedPrompts::Off,
-                (false, _) => SelectedPrompts::Auto,
+            _ => match mnk::prompt_mode() {
+                PromptMode::Auto => SelectedPrompts::Auto,
+                PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
+                PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
+                PromptMode::Xbox => SelectedPrompts::Off,
             },
         };
         if mnk::enabled() {
@@ -248,6 +265,13 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
+    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
+        if larp_loader::enable_parachute_guard(&hash, image.base()) {
+            tracing::info!("parachute mission guard enabled");
+        } else {
+            tracing::warn!("parachute mission guard unavailable for this title image");
+        }
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
@@ -261,7 +285,12 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
+    // SAFETY: the image matches the original hash and the title has not started.
+    unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
     crate::hooks::capacities(&hash, image.base());
+    // SAFETY: this is the mapped image for this hash, before the title runs.
+    unsafe { crate::hooks::range_allocator(&hash, image.base()) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -280,6 +309,10 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
+    // The upscaler is optional. The GPU is required for CPU-addressed
+    // textures, including the first water readback. Stop before spawn_main
+    // with the original initialization error instead of aborting there.
+    larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
@@ -290,8 +323,8 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
@@ -313,6 +346,9 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    // A direct entry-point return bypasses the CRT exit hook. Drain before
+    // the loader's atexit handler ends the other threads.
+    larp_hle::modules::lifecycle::drain_saves();
     println!("title exited with {code}");
     Ok(())
 }

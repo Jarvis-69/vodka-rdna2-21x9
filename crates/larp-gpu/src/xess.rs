@@ -7,8 +7,8 @@
 //! where the dispatch stands.
 //!
 //! The runtime is Intel's `libxess.dll` (XeSS SDK, `xess.h`,
-//! `xess_d3d12.h`), loaded by path from `xess\` beside `larp.exe`,
-//! `larp.exe`'s own folder, or the folder `LARP_XESS_PATH` names. It runs
+//! `xess_d3d12.h`), loaded by path from `xess\` beside `vodka.exe`,
+//! `vodka.exe`'s own folder, or the folder `LARP_XESS_PATH` names. It runs
 //! on any D3D12 card with shader model 6.4 (the DP4a path off Intel cards).
 //!
 //! What the SDK's guide (`xess_sr_developer_guide_english.md`) asks, and
@@ -171,7 +171,7 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 const LIBRARY: &str = "libxess.dll";
 
 /// The library to load: in the folder `LARP_XESS_PATH` names; without it,
-/// the first of `xess\` beside `larp.exe` and `larp.exe`'s own folder that
+/// the first of `xess\` beside `vodka.exe` and `vodka.exe`'s own folder that
 /// holds one.
 fn library_path() -> Result<String, String> {
     if let Some(folder) = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
@@ -184,7 +184,7 @@ fn library_path() -> Result<String, String> {
         .map(|folder| folder.join(LIBRARY))
         .find(|file| file.is_file())
         .map(|file| file.display().to_string())
-        .ok_or_else(|| format!("no {LIBRARY} in xess\\ beside larp.exe or beside larp.exe, and LARP_XESS_PATH unset"))
+        .ok_or_else(|| format!("Could not find {LIBRARY} beside vodka.exe or in its xess subfolder. Set LARP_XESS_PATH to the folder containing {LIBRARY}."))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -316,7 +316,6 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
         r if r <= 1.01 => (106, "native anti-aliasing"),
-        r if r <= 1.35 => (105, "ultra quality plus"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
         r if r <= 2.01 => (102, "balanced"),
@@ -466,7 +465,6 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
-    pub reactive: This,
     pub output: This,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
@@ -534,13 +532,6 @@ pub(crate) fn dispatch(
         return Err(());
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
-    let reactive = crate::dlss::input_resource(list, d.reactive);
-    let hdr = ctx.flags & FFX_HDR != 0;
-    let sharpen_src = crate::sharpen::prepare_dlss_target(output.as_raw(), hdr);
-    let xess_out = sharpen_src.as_ref().map_or(output.as_raw(), |(r, _, _)| {
-        list.keep(r);
-        r.as_raw()
-    });
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     let flags = match s.initialised {
         Some(flags) => flags,
@@ -623,8 +614,8 @@ pub(crate) fn dispatch(
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
-        responsive_mask: reactive.map_or(std::ptr::null_mut(), Interface::as_raw),
-        output: xess_out,
+        responsive_mask: std::ptr::null_mut(),
+        output: output.as_raw(),
         jitter,
         exposure: 1.0,
         reset_history: u32::from(d.reset || !s.evaluated),
@@ -650,9 +641,6 @@ pub(crate) fn dispatch(
     if result < SUCCESS {
         once_failed("executing", result);
         return Err(());
-    }
-    if let Some((src, strength, mode)) = sharpen_src {
-        crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode);
     }
     runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);
@@ -682,7 +670,6 @@ mod tests {
     #[test]
     fn presets_hold_the_title_ratios() {
         assert_eq!(preset(1.0).0, 106);
-        assert_eq!(preset(1.0 / 0.77).0, 105); // ultra quality (0.77 -> 1.30x)
         assert_eq!(preset(1.5).0, 104); // quality, 2/3
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
         assert_eq!(preset(2.0).0, 102); // performance, 1/2

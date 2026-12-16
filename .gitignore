@@ -37,3 +37,8 @@ node_modules/
 # The shipped list of the game's pipelines is the owner's to add; its shaders never.
 /pipelines-list/*.bin
 /pipelines-list/*.txt
+# Private developer captures include game-derived data.
+*.vkr
+*.vkt
+*.vkt.*.partial
+/replay-output/

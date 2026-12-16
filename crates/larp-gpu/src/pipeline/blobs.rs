@@ -219,7 +219,8 @@ pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
+type DriverCall = (u32, &'static str, String, u64);
+static CALLS: Mutex<Vec<DriverCall>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
@@ -232,7 +233,7 @@ pub(crate) fn label(text: String) {
 }
 
 /// The pipeline this thread is making ([`label`]).
-fn label_now() -> String {
+pub(super) fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
 }
 
@@ -266,10 +267,30 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
+    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    describe_calls(&calls, 0)
+}
+
+/// The progress thread must not wait on a worker or format under its lock.
+pub(super) fn stall_note() -> String {
+    stall_snapshot(&CALLS)
+}
+
+fn stall_snapshot(registry: &Mutex<Vec<DriverCall>>) -> String {
+    let Ok(calls) = registry.try_lock() else {
+        return "pipeline calls unavailable".into();
+    };
+    let visible = calls.len().min(4);
+    let omitted = calls.len() - visible;
+    let snapshot = calls[..visible].to_vec();
+    drop(calls);
+    describe_calls(&snapshot, omitted)
+}
+
+fn describe_calls(calls: &[DriverCall], omitted: usize) -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
     if calls.is_empty() {
         text.push_str("no creation running");
     }
@@ -280,6 +301,9 @@ pub(crate) fn removal_note() -> String {
             if i == 0 { "" } else { ", " },
             now.saturating_sub(*since) as f64 / 1000.0
         );
+    }
+    if omitted > 0 {
+        let _ = write!(text, ", {omitted} more");
     }
     text
 }
@@ -440,14 +464,13 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// The name of the pipeline [`pipeline`] was last asked for on this
-    /// thread ([`take_last_name`]).
+    /// The last graphics or mesh pipeline name for the warm manifest
+    /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// The name of the pipeline [`pipeline`] was last asked for on this
-/// thread, made, loaded or passed over, taken (so `None` until it is asked
-/// for another): what `super::manifest` keeps against a title pipeline's key.
+/// Takes the graphics or mesh pipeline name recorded for the warm manifest
+/// on this thread, whether made, loaded or passed over.
 pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
 }
@@ -477,8 +500,12 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Checks the cache during warming, before building the host description.
-pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+/// Record the name once for the manifest and check the cache when warming.
+/// A compute pipeline always needs its host object and never uses the manifest.
+fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
+    if kind == "compute" {
+        return false;
+    }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && on_disk(name) {
         WARMING.set((true, true));
@@ -527,6 +554,25 @@ fn read(name: &str) -> Found {
     };
     COUNTS.read.add(began.elapsed());
     found
+}
+
+/// The offline preparation hint needs a valid payload, not just a filename.
+/// Never use this as a substitute for driver validation when loading a PSO.
+pub(super) fn valid_payload(name: &str) -> bool {
+    // Check the file in place without building a second, resident PSO.
+    use std::io::Read;
+    let Some(dir) = entries() else { return false };
+    let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
+    let mut header = [0u8; HEADER];
+    if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
+        return false;
+    }
+    let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    if len == 0 || file.metadata().ok().and_then(|m| m.len().checked_sub(HEADER as u64)) != Some(len) {
+        return false;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file).is_ok() && hash.count() == len && header[16..] == hash.finalize().as_bytes()[..16]
 }
 
 /// A time measured many times: how many, the total and the longest, in
@@ -590,25 +636,56 @@ struct Counts {
     blob_bytes: [AtomicU64; 3],
 }
 
-static COUNTS: Counts = Counts {
-    absent: AtomicU64::new(0),
-    damaged: AtomicU64::new(0),
-    written: AtomicU64::new(0),
-    written_bytes: AtomicU64::new(0),
-    write_failed: AtomicU64::new(0),
-    blob_failed: AtomicU64::new(0),
-    queue: AtomicU64::new(0),
-    queue_peak: AtomicU64::new(0),
-    queue_bytes_peak: AtomicU64::new(0),
-    no_room: AtomicU64::new(0),
-    room_wait: Timed::new(),
-    write: Timed::new(),
-    get_blob: Timed::new(),
-    read: Timed::new(),
-    with_blob: [const { Timed::new() }; 3],
-    without: [const { Timed::new() }; 3],
-    blob_bytes: [const { AtomicU64::new(0) }; 3],
-};
+impl Counts {
+    const fn new() -> Self {
+        Self {
+            absent: AtomicU64::new(0),
+            damaged: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
+            write_failed: AtomicU64::new(0),
+            blob_failed: AtomicU64::new(0),
+            queue: AtomicU64::new(0),
+            queue_peak: AtomicU64::new(0),
+            queue_bytes_peak: AtomicU64::new(0),
+            no_room: AtomicU64::new(0),
+            room_wait: Timed::new(),
+            write: Timed::new(),
+            get_blob: Timed::new(),
+            read: Timed::new(),
+            with_blob: [const { Timed::new() }; 3],
+            without: [const { Timed::new() }; 3],
+            blob_bytes: [const { AtomicU64::new(0) }; 3],
+        }
+    }
+
+    fn cache_summary(
+        &self,
+        shader: (u64, u64, u64),
+        loaded_with_blob: u64,
+        made_without: u64,
+        refused: &Mutex<BTreeMap<i32, u64>>,
+    ) -> CacheSummary {
+        let refused: u64 = refused.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
+        CacheSummary {
+            shader_hits: shader.0,
+            shader_misses: shader.1,
+            shader_store_failures: shader.2,
+            loaded_with_blob,
+            made_without,
+            no_entry: self.absent.load(Relaxed),
+            damaged: self.damaged.load(Relaxed),
+            refused,
+            written: self.written.load(Relaxed),
+            pending_writes: self.queue.load(Relaxed),
+            write_failed: self.write_failed.load(Relaxed),
+            no_blob_from_host: self.blob_failed.load(Relaxed),
+            not_kept_no_room: self.no_room.load(Relaxed),
+        }
+    }
+}
+
+static COUNTS: Counts = Counts::new();
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
@@ -620,136 +697,37 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
-/// What the SEH guard ([`guarded`]) caught: the exception's code, where it
-/// was raised and, for an access violation, its kind (0 read, 1 write, 8
-/// execute) and address. Filled by `d3d12ma/seh_guard.c`.
-#[repr(C)]
-#[derive(Default)]
-struct SehFault {
-    code: u32,
-    access_kind: u32,
-    address: u64,
-    access_address: u64,
+/// Both a cached load and a fresh compilation can enter the driver compiler.
+/// Keep the guard inside the attempt so a refused load still takes the usual
+/// fresh path and only a successful creation can replace its blob.
+pub(super) struct Attempt<'a> {
+    name: &'a str,
+    pub(super) cached: Option<&'a [u8]>,
 }
 
-unsafe extern "C" {
-    fn larp_seh_call(
-        f: unsafe extern "C" fn(*mut std::ffi::c_void),
-        ctx: *mut std::ffi::c_void,
-        fault: *mut SehFault,
-    ) -> i32;
-}
-
-/// Whether the host's `Create*PipelineState` runs inside an SEH guard
-/// (`LARP_COMPILER_GUARD`: `1`/`on` on, `0`/`off` off; else on with an AMD
-/// host): a fault in the driver's shader compiler (amdxc64) then skips that
-/// pipeline instead of ending the game. From larp-amd fdfe2bd.
-fn compiler_guard() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
-            Some(v) if ["1", "on", "true"].iter().any(|s| v.eq_ignore_ascii_case(s)) => true,
-            Some(v) if ["0", "off", "false"].iter().any(|s| v.eq_ignore_ascii_case(s)) => false,
-            _ => larp_shader::emit::host_is_amd(),
-        };
-        tracing::info!(on, "pipelines: SEH guard around the host's Create*PipelineState (LARP_COMPILER_GUARD)");
-        on
-    })
-}
-
-/// The module and offset `address` lies in, else the bare address.
-fn locate_fault_address(address: usize) -> String {
-    use windows_sys::Win32::Foundation::HMODULE;
-    use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
-        GetModuleHandleExW,
-    };
-    let mut module: HMODULE = std::ptr::null_mut();
-    // SAFETY: looks up the module holding `address` without changing its count.
-    let found = unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            address as *const u16,
-            &mut module,
-        )
-    };
-    if found == 0 {
-        return format!("{address:#x}");
+impl Attempt<'_> {
+    /// The descriptor and everything it references must outlive this call.
+    pub(super) unsafe fn create(
+        &self,
+        desc: larp_shader::emit::host::PipelineDesc<'_>,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let mode = if self.cached.is_some() { "load" } else { "make" };
+        // SAFETY: the caller supplies a live descriptor for this attempt.
+        unsafe { super::host::compiler_guard::create(desc, self.name, mode) }
     }
-    let mut path = [0u16; 260];
-    // SAFETY: a loaded module; the buffer's length is passed.
-    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..len as usize]);
-    let file = path.rsplit('\\').next().unwrap_or(&path);
-    format!("{file}+{:#x}", address.saturating_sub(module as usize))
-}
-
-/// `create`, inside the SEH guard when [`compiler_guard`] is on: a fault
-/// in the driver while it compiles is logged ("compiler fault caught") and
-/// the pipeline refused with `E_FAIL`, so the caller skips it.
-fn guarded<F>(name: &str, mode: &str, create: F) -> windows::core::Result<ID3D12PipelineState>
-where
-    F: FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-{
-    if !compiler_guard() {
-        return create();
-    }
-    struct Ctx<F> {
-        func: Option<F>,
-        result: Option<windows::core::Result<ID3D12PipelineState>>,
-    }
-    unsafe extern "C" fn trampoline<F>(raw: *mut std::ffi::c_void)
-    where
-        F: FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-    {
-        // SAFETY: `raw` points to a live `Ctx<F>` on `guarded`'s stack.
-        let ctx = unsafe { &mut *raw.cast::<Ctx<F>>() };
-        if let Some(func) = ctx.func.take() {
-            ctx.result = Some(func());
-        }
-    }
-    let mut ctx = Ctx { func: Some(create), result: None };
-    let mut fault = SehFault::default();
-    // SAFETY: `trampoline::<F>` runs synchronously inside `larp_seh_call`'s `__try` with a
-    // pointer to `ctx`, which outlives the call.
-    let ok = unsafe { larp_seh_call(trampoline::<F>, (&raw mut ctx).cast(), &raw mut fault) };
-    if ok != 0 {
-        return ctx.result.unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)));
-    }
-    let access = if fault.code == 0xC000_0005 {
-        let op = match fault.access_kind {
-            0 => "read",
-            1 => "write",
-            _ => "execute",
-        };
-        format!("{op} {:#x}", fault.access_address)
-    } else {
-        String::new()
-    };
-    tracing::error!(
-        mode,
-        blob = name,
-        shaders = %label_now(),
-        exception = %format_args!("{:#010x}", fault.code),
-        at = %locate_fault_address(fault.address as usize),
-        access = %access,
-        "host pipeline: driver shader compiler fault caught by LARP_COMPILER_GUARD; skipping pipeline"
-    );
-    Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
 /// only on a pipeline worker while the writers' queue is full ([`queue`]),
 /// at most [`ROOM_PATIENCE`], and never on a title thread.
-pub(crate) fn pipeline(
+pub(super) fn pipeline(
     name: &str,
     kind: &str,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if kind != "compute" && pass_over_if_on_disk(name) {
+    if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -759,7 +737,7 @@ pub(crate) fn pipeline(
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                guarded(name, "load", || create(Some(&blob)))
+                create(Attempt { name, cached: Some(&blob) })
             };
             match made {
                 Ok(pso) => {
@@ -811,10 +789,11 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        guarded(name, "make", || create(None))?
+        create(Attempt { name, cached: None })?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    crate::drivercache::uncached_pipeline_created();
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",
@@ -1188,10 +1167,8 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// The host's sweep checks once per second. Start a save at most every
+/// 20 s here, including a rebuilt manifest that only reused existing blobs.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -1200,11 +1177,78 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if WRITTEN.load(Relaxed) == written && !metadata_pending() {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
+    request_save();
+}
+
+fn metadata_pending() -> bool {
+    super::created::waiting() || super::manifest::waiting()
+}
+
+/// Cumulative shader-translation and pipeline-blob cache counts since start
+/// (`pending_writes` is the live writer queue depth). Non-destructive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheSummary {
+    shader_hits: u64,
+    shader_misses: u64,
+    shader_store_failures: u64,
+    loaded_with_blob: u64,
+    made_without: u64,
+    no_entry: u64,
+    damaged: u64,
+    refused: u64,
+    written: u64,
+    pending_writes: u64,
+    write_failed: u64,
+    no_blob_from_host: u64,
+    not_kept_no_room: u64,
+}
+
+/// The first drain may occur either before or after the render-phase fence.
+/// Report cumulative totals at both, without draining counters or flushing the writer.
+pub(super) fn report_cache_reuse(checkpoint: &'static str) {
+    let (shader_hits, shader_misses) = crate::shader_cache::counts();
+    let summary = COUNTS.cache_summary(
+        (shader_hits, shader_misses, crate::shader_cache::store_failures()),
+        LOADED.load(Relaxed),
+        MADE.load(Relaxed),
+        &REFUSED,
+    );
+    // Normal launcher logs use info. Distinguish a manifest refresh
+    // from driver refusals or a cache that cannot be persisted.
+    tracing::info!(
+        checkpoint,
+        shader_hits = summary.shader_hits,
+        shader_misses = summary.shader_misses,
+        shader_store_failures = summary.shader_store_failures,
+        loaded_with_blob = summary.loaded_with_blob,
+        made_without = summary.made_without,
+        no_entry = summary.no_entry,
+        damaged = summary.damaged,
+        refused = summary.refused,
+        written = summary.written,
+        pending_writes = summary.pending_writes,
+        write_failed = summary.write_failed,
+        no_blob_from_host = summary.no_blob_from_host,
+        not_kept_no_room = summary.not_kept_no_room,
+        "pipelines: {checkpoint} cache reuse"
+    );
+}
+
+/// Checkpoint a short startup even if the next sweep or normal exit
+/// never happens. The progress thread never waits for disk I/O.
+pub(super) fn startup_drained() {
+    if metadata_pending() {
+        request_save();
+    }
+    report_cache_reuse("startup");
+}
+
+fn request_save() {
     // The flag has the next writer to take a job save first
     // ([`run_writer`]); the job wakes one if all are idle.
     CREATED_WANTED.store(true, Release);
@@ -1286,6 +1330,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_summary_reads_cumulative_counters_without_resetting() {
+        let counts = Counts::new();
+        counts.absent.store(2, Relaxed);
+        counts.damaged.store(1, Relaxed);
+        counts.written.store(3, Relaxed);
+        counts.queue.store(1, Relaxed);
+        counts.write_failed.store(1, Relaxed);
+        counts.blob_failed.store(2, Relaxed);
+        counts.no_room.store(1, Relaxed);
+        let refused = Mutex::new(BTreeMap::from([(0x8007_0057_u32 as i32, 1), (0x887A_0021_u32 as i32, 2)]));
+
+        let first = counts.cache_summary((1200, 3, 1), 3806, 4, &refused);
+        let again = counts.cache_summary((1200, 3, 1), 3806, 4, &refused);
+        assert_eq!(first, again);
+        assert_eq!(
+            first,
+            CacheSummary {
+                shader_hits: 1200,
+                shader_misses: 3,
+                shader_store_failures: 1,
+                loaded_with_blob: 3806,
+                made_without: 4,
+                no_entry: 2,
+                damaged: 1,
+                refused: 3,
+                written: 3,
+                pending_writes: 1,
+                write_failed: 1,
+                no_blob_from_host: 2,
+                not_kept_no_room: 1,
+            }
+        );
+        assert_eq!(refused.lock().unwrap().len(), 2);
+
+        counts.written.store(4, Relaxed);
+        counts.queue.store(0, Relaxed);
+        *refused.lock().unwrap().entry(0x887A_0020_u32 as i32).or_default() += 1;
+        let after_second_batch = counts.cache_summary((1850, 5, 2), 6035, 6, &refused);
+        assert_eq!(after_second_batch.loaded_with_blob, 6035);
+        assert_eq!(after_second_batch.made_without, 6);
+        assert_eq!(after_second_batch.shader_hits, 1850);
+        assert_eq!(after_second_batch.shader_misses, 5);
+        assert_eq!(after_second_batch.shader_store_failures, 2);
+        assert_eq!(after_second_batch.refused, 4);
+        assert_eq!(after_second_batch.written, 4);
+        assert_eq!(after_second_batch.pending_writes, 0);
+        assert_eq!(refused.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stalled_driver_snapshot_is_bounded_and_never_waits_for_the_registry() {
+        let calls = Mutex::new((0..6).map(|i| (i, "make", format!("key-{i}"), 0)).collect());
+        let held = calls.lock().unwrap();
+        assert_eq!(stall_snapshot(&calls), "pipeline calls unavailable");
+        drop(held);
+        let note = stall_snapshot(&calls);
+        assert!(note.contains("key-3") && !note.contains("key-4") && note.ends_with("2 more"));
+    }
+
+    #[test]
+    fn only_graphics_and_mesh_record_warm_manifest_names() {
+        let _ = take_last_name();
+        for kind in ["graphics", "mesh", "compute"] {
+            let (skipped, passed) = unless_on_disk(false, || pass_over_if_on_disk(kind, "name"));
+            assert!(!skipped && !passed);
+            assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
+        }
+    }
+
+    #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-scan-{}", std::process::id()));
         std::fs::create_dir(&root)?;
@@ -1353,7 +1467,16 @@ mod tests {
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
+            assert!(valid_payload(name));
+            if name == last {
+                // A stale index entry or a file with the right length is not enough.
+                let mut damaged = bytes;
+                damaged[HEADER] ^= 1;
+                std::fs::write(&path, damaged)?;
+                assert!(!valid_payload(name));
+            }
             std::fs::remove_file(path)?;
+            assert!(!valid_payload(name));
         }
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
@@ -1505,37 +1628,5 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
-    }
-}
-
-#[cfg(test)]
-mod seh_tests {
-    use super::*;
-
-    #[test]
-    fn seh_guard_passes_normal_return() {
-        unsafe extern "C" fn ok_fn(ctx: *mut std::ffi::c_void) {
-            unsafe { *ctx.cast::<u32>() = 42 };
-        }
-        let mut out = 0u32;
-        let mut fault = SehFault::default();
-        // SAFETY: `ok_fn` writes the `u32` it is given.
-        let ok = unsafe { larp_seh_call(ok_fn, (&raw mut out).cast(), &raw mut fault) };
-        assert_eq!((ok, out, fault.code), (1, 42, 0));
-    }
-
-    #[cfg(target_env = "msvc")]
-    #[test]
-    fn seh_guard_catches_null_read_access_violation() {
-        unsafe extern "C" fn null_read(ctx: *mut std::ffi::c_void) {
-            // A read at 0x8, as amdxc64's null dereference.
-            let _ = unsafe { std::ptr::read_volatile((ctx as *const u64).byte_add(8)) };
-        }
-        let mut fault = SehFault::default();
-        // SAFETY: the fault is caught inside the guard.
-        let ok = unsafe { larp_seh_call(null_read, std::ptr::null_mut(), &raw mut fault) };
-        assert_eq!(ok, 0);
-        assert_eq!((fault.code, fault.access_kind, fault.access_address), (0xC000_0005, 0, 0x8));
-        assert_ne!(fault.address, 0);
     }
 }
