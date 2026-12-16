@@ -212,7 +212,7 @@ Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # No replacement shaders in this repository or its release: the launcher and play.ps1 download
-# VODKA v0.6.1's own (scripts/shader-pack.sha256 lists them). Only that list is shipped.
+# VODKA v0.7.6's own (scripts/shader-pack.sha256 lists them). Only that list is shipped.
 $shaderFiles = @()
 
 
