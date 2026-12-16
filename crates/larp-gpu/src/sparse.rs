@@ -166,7 +166,9 @@ struct Registry {
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
-    dead: Vec<u64>,
+    /// Ended buffers with chunks mapped: their id, and the host submission started and the frame
+    /// when they ended (`LARP_RT_DEFER_UNMAP`: a ray-tracing one is let go only after both).
+    dead: Vec<(u64, u64, u64)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -187,6 +189,26 @@ static URGENT: AtomicBool = AtomicBool::new(false);
 /// `idle` becomes eligible to unmap (`u64::MAX`: `idle` is empty). Avoids
 /// locking [`SPARSE`] on every submission during the 2 s idle grace period.
 static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Frames an ended ray-tracing buffer keeps its tiles mapped past the submissions that may use it.
+const RT_DEAD_FRAMES: u64 = 4;
+
+/// `LARP_RT_DEFER_UNMAP` (on unless `0`/`off`; from our larp builds, a port of MiniXS
+/// 2.2.0-rc.8 #687): no live ray-tracing buffer (structures, positions) sees its idle chunks
+/// mapped to NULL, and an ended one only after the submissions started before it ended have
+/// finished, plus [`RT_DEAD_FRAMES`]. Those mappings to NULL are what RTX 40/50 and RDNA cards
+/// were seen to lose the device on with ray tracing on (0x887A0006 / 0x887A0005).
+fn keep_rt_mapped(class: Class) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_DEFER_UNMAP").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        if on {
+            tracing::info!("ray tracing: idle tiles of live structures stay mapped, ended ones wait for their submissions (LARP_RT_DEFER_UNMAP)");
+        }
+        on
+    });
+    on && matches!(class, Class::Positions | Class::Structures)
+}
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -374,7 +396,7 @@ impl Drop for Sparse {
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
-                r.dead.push(self.id);
+                r.dead.push((self.id, crate::host::submissions().0, crate::frame::current()));
                 URGENT.store(true, Ordering::Release);
                 None
             }
@@ -489,6 +511,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
                 continue;
             }
+            // `LARP_RT_DEFER_UNMAP`: an idle chunk of a live ray-tracing buffer stays mapped.
+            if keep_rt_mapped(e.class) {
+                continue;
+            }
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -498,7 +524,18 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
-        for id in std::mem::take(dead) {
+        let (_, finished_submission) = crate::host::submissions();
+        let frame = crate::frame::current();
+        let mut waiting = Vec::new();
+        for (id, ended_after, ended_frame) in std::mem::take(dead) {
+            // `LARP_RT_DEFER_UNMAP`: a ray-tracing buffer's tiles go to NULL only once the
+            // submissions started before it ended have finished, and 4 frames more.
+            if buffers.get(&id).is_some_and(|e| keep_rt_mapped(e.class))
+                && (finished_submission < ended_after || frame < ended_frame.saturating_add(RT_DEAD_FRAMES))
+            {
+                waiting.push((id, ended_after, ended_frame));
+                continue;
+            }
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
@@ -512,6 +549,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
+        *dead = waiting;
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
             idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
