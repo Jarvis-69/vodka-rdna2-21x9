@@ -28,8 +28,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install black
-      # Checks every tracked .py file; passes when there are none.
-      - run: black --check --diff .
+      # Checks every tracked .py file of ours; passes when there are none. vodka's own
+      # Python tools (linux/, scripts/) stay as vodka has them, so its updates merge cleanly.
+      - run: black --check --diff --extend-exclude '^/(linux|scripts)/' .
 
   clippy:
     name: Clippy (Rust lint)
