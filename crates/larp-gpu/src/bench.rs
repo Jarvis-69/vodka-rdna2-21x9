@@ -1,7 +1,9 @@
 //! The benchmark's measurement (`larp-hle` gameinput `bench`, started with
 //! F11): every time between the title's presents from [`start`] to
 //! [`stop`], and the card's busy share at each report line, summed up in
-//! frames per second ([`Summary`]). The panel at the top of the output
+//! frames per second ([`Summary`]), with the figures VIctory-xmem and vodka
+//! issue #2832 give (the 99th percentile frame, long frames in a thousand,
+//! the rate between them). The panel at the top of the output
 //! says when it starts and what it found ([`say`]), and hides itself after
 //! a while.
 
@@ -90,6 +92,10 @@ pub fn say(lines: &[String], shown: Duration) {
     PANEL_UNTIL.store(until.max(1), Ordering::Relaxed);
 }
 
+/// A frame this long or longer (65 ms: 15.4 frames a second) is a long one,
+/// as vodka issue #2832 counts them.
+pub const LONG_FRAME_US: u32 = 65_000;
+
 /// What a measurement found, in frames per second.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
@@ -103,10 +109,18 @@ pub struct Summary {
     pub low_1: f64,
     /// The rate of the slowest 0.1 % of frames.
     pub low_01: f64,
+    /// The rate of the frame 99 % of frames are quicker than (VIctory-xmem's
+    /// "1 % low").
+    pub p99: f64,
     /// The slowest frame's rate.
     pub slowest: f64,
+    /// The rate with the long frames ([`LONG_FRAME_US`]) left out: how the
+    /// title runs between its stalls.
+    pub sustained: f64,
     /// Frames slower than 20 a second.
     pub below_20: usize,
+    /// Long frames ([`LONG_FRAME_US`]) in a thousand.
+    pub long_per_1000: f64,
     /// Frames shown for each of the title's (1 + those frame generation
     /// adds).
     pub shown_each: u32,
@@ -143,14 +157,28 @@ impl Summary {
             by_second[i] += 1;
         }
         by_second.truncate((total / 1_000_000) as usize);
+        // The frame 99 % are quicker than: the 99th of a hundred, slowest
+        // first from the other end.
+        let p99 = match slowest_first.len() {
+            0 => 0.0,
+            n => rate(f64::from(slowest_first[n - 1 - ((n as f64 * 0.99) as usize).min(n - 1)])),
+        };
+        let (short, short_us) = times
+            .iter()
+            .filter(|&&t| t < LONG_FRAME_US)
+            .fold((0usize, 0u64), |(n, sum), &t| (n + 1, sum + u64::from(t)));
+        let long = times.len() - short;
         Summary {
             frames: times.len(),
             seconds,
             average: if seconds > 0.0 { times.len() as f64 / seconds } else { 0.0 },
             low_1: low(0.01),
             low_01: low(0.001),
+            p99,
             slowest: slowest_first.first().map_or(0.0, |&t| rate(f64::from(t))),
+            sustained: if short_us > 0 { short as f64 * 1e6 / short_us as f64 } else { 0.0 },
             below_20: times.iter().filter(|&&t| t > 50_000).count(),
+            long_per_1000: if times.is_empty() { 0.0 } else { long as f64 * 1000.0 / times.len() as f64 },
             shown_each: shown_each.max(1),
             card_busy: (!busy.is_empty()).then(|| busy.iter().map(|&b| f64::from(b)).sum::<f64>() / busy.len() as f64),
             by_second,
@@ -169,7 +197,8 @@ mod tests {
         assert!((s.seconds - 6.0).abs() < 1e-9);
         assert!((s.average - 50.0).abs() < 1e-9);
         assert!((s.low_1 - 50.0).abs() < 1e-9 && (s.low_01 - 50.0).abs() < 1e-9);
-        assert_eq!(s.below_20, 0);
+        assert!((s.p99 - 50.0).abs() < 1e-9 && (s.sustained - 50.0).abs() < 1e-9);
+        assert_eq!((s.below_20, s.long_per_1000), (0, 0.0));
         assert_eq!(s.card_busy, None);
         assert_eq!(s.by_second, vec![50; 6]);
     }
@@ -184,6 +213,11 @@ mod tests {
         assert!((s.low_01 - 10.0).abs() < 1e-9);
         assert!((s.slowest - 10.0).abs() < 1e-9);
         assert_eq!(s.below_20, 10);
+        // The 991st quickest of 1000 is the first slow one; without the ten
+        // long ones, 990 frames of 20 ms.
+        assert!((s.p99 - 10.0).abs() < 1e-9);
+        assert!((s.sustained - 50.0).abs() < 1e-9);
+        assert!((s.long_per_1000 - 10.0).abs() < 1e-9);
         assert!((s.average - 1000.0 / 20.8).abs() < 1e-9);
         assert_eq!(s.shown_each, 2);
         assert_eq!(s.card_busy, Some(95.0));
@@ -203,6 +237,7 @@ mod tests {
     fn nothing_measured_says_zero() {
         let s = Summary::of(&[], &[], 0);
         assert_eq!((s.frames, s.average, s.low_1, s.slowest, s.shown_each), (0, 0.0, 0.0, 0.0, 1));
+        assert_eq!((s.p99, s.sustained, s.long_per_1000), (0.0, 0.0, 0.0));
         assert!(s.by_second.is_empty());
     }
 }

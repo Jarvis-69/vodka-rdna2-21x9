@@ -340,6 +340,9 @@ pub fn run(
     // The world map's idle reticle in the virtual HUD's canvas (virtual HUD only).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapreticle::install(image.base()) };
+    // The benchmark's flights (`LARP_BENCH` only): PLAYER_PED_ID's handler hooked, before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::benchroute::install(&hash, image.base(), image.info().size_of_image as usize) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
